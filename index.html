@@ -649,7 +649,10 @@ const enforceTextbookSolidGeometry = (sourcePoints, solidName = '') => {
     const baseLabel = label.replace(/'+$/, ''); const baseEntry = pointMap.get(baseLabel);
     if (baseEntry) primePairs.push({ base: baseEntry.p, primeIndex: entry.index, currentPrime: entry.p });
   });
-  if (primePairs.length >= 2) {
+  // Chóp cụt có đáy trên là ảnh vị tự của đáy dưới, KHÔNG phải ảnh tịnh tiến.
+  // Quy tắc tịnh tiến chỉ được phép áp dụng cho hình hộp/lăng trụ.
+  const isFrustum = /chóp\s*cụt|pyramid[_\s-]*frustum|truncated[_\s-]*pyramid/i.test(nameText);
+  if (primePairs.length >= 2 && !isFrustum) {
     let translation = primePairs.reduce((sum, pair) => { const v = getVector(pair.base, pair.currentPrime); return { x: sum.x + v.x, y: sum.y + v.y, z: sum.z + v.z }; }, { x: 0, y: 0, z: 0 });
     translation = scaled(translation, 1 / primePairs.length);
 
@@ -750,7 +753,7 @@ const extractMathFromXml = (xmlStr) => {
     return extractedText;
 };
 
-const apiKey = "AIzaSyA16vY-_LwaMulQ8VNSo6uwlqq8GE8t8to";
+const apiKey = "";
 const inspectAIErrorResponse = async (response) => {
   let errorData = null;
   try { errorData = await response.clone().json(); } catch (error) { }
@@ -4239,6 +4242,377 @@ const Geometry3DViewer = ({
   );
 };
 
+// ===== GEOPLAY: BỘ DỰNG CHÓP CỤT TỨ GIÁC CHẮC CHẮN (KHÔNG PHỤ THUỘC TỌA ĐỘ AI) =====
+const isQuadrilateralFrustumRequest = (request, result = null) => {
+  const text = `${request || ''} ${result?.solidName || ''}`.normalize('NFC').toLowerCase();
+  const kind = String(result?.solidType || '').toLowerCase();
+  const isFrustum = /(?:chóp\s*cụt|pyramid[_\s-]*frustum|truncated[_\s-]*pyramid)/i.test(text)
+    || ['pyramid_frustum','truncated_pyramid','frustum_pyramid'].includes(kind);
+  if (!isFrustum || /(?:nón\s*cụt|cone[_\s-]*frustum)/i.test(text)) return false;
+  // Chỉ dựng chóp cụt đáy tứ giác, không thay hình tam giác/ngũ giác theo yêu cầu.
+  if (/(?:tam\s*giác|ngũ\s*giác|lục\s*giác|thất\s*giác|đáy\s*3\s*cạnh|đáy\s*5\s*cạnh|đáy\s*6\s*cạnh)/i.test(text)) return false;
+  const sides = Number(result?.baseSides);
+  const explicitQuad = /(tứ\s*giác|hình\s*vuông|đáy\s*vuông|đáy\s*4\s*cạnh|ABCD|A['′]B['′]C['′]D['′])/i.test(String(request || ''));
+  if (!explicitQuad && Number.isFinite(sides) && sides >= 3 && sides !== 4) return false;
+  return explicitQuad || /(tứ\s*giác|hình\s*vuông|đáy\s*vuông|đáy\s*4\s*cạnh|ABCD|A['′]B['′]C['′]D['′])/i.test(text)
+    || sides === 4 || (isFrustum && !/(?:tam\s*giác|đa\s*giác\s*\d+)/i.test(text));
+};
+const buildQuadrilateralFrustum3D = (request, result = {}) => {
+  const query = String(request || '').normalize('NFC').replace(/,/g, '.');
+  const decimal = '[0-9]+(?:\\.[0-9]+)?';
+  const read = (exp) => {
+    const m = query.match(new RegExp(exp + '\\s*[:=]?\\s*(' + decimal + ')', 'i'));
+    return m && Number.isFinite(Number(m[1])) && Number(m[1]) > 0 ? Number(m[1]) : null;
+  };
+  const finitePositive = v => Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null;
+  const largeGiven = read('(?:cạnh\\s*)?đáy\\s*lớn(?:\\s*(?:dài|bằng|là|cạnh))?')
+    || read('cạnh\\s*(?:hình\\s*vuông\\s*)?đáy\\s*dưới')
+    || finitePositive(result?.bottomSide) || finitePositive(result?.bottomEdge);
+  const smallGiven = read('(?:cạnh\\s*)?đáy\\s*nhỏ(?:\\s*(?:dài|bằng|là|cạnh))?')
+    || read('cạnh\\s*(?:hình\\s*vuông\\s*)?đáy\\s*trên')
+    || finitePositive(result?.topSide) || finitePositive(result?.topEdge);
+  const hGiven = read('chiều\\s*cao(?:\\s*(?:bằng|là))?') || read('cao') || finitePositive(result?.height);
+  const missing = [];
+  if (!largeGiven) missing.push('cạnh đáy lớn');
+  if (!smallGiven) missing.push('cạnh đáy nhỏ');
+  if (!hGiven) missing.push('chiều cao');
+  const sideBig = largeGiven || 4;
+  const sideSmallRaw = smallGiven || sideBig * 0.55;
+  const sideSmall = sideSmallRaw;
+  const height = hGiven || 3;
+  const ratio = sideSmall / sideBig;
+  if (!(height > 0 && ratio > 0 && ratio < 1)) throw new Error('Kích thước chóp cụt không hợp lệ. Đáy nhỏ phải nhỏ hơn đáy lớn, chiều cao phải dương.');
+  const quadText = `${query} ${result?.solidName || ''}`.toLowerCase();
+  const regular = /tứ\s*giác\s*đều|hình\s*vuông|đáy\s*vuông|vuông/i.test(quadText);
+  // Nếu AI trả đáy tứ giác lồi đúng, giữ tỉ lệ các cạnh và góc của nó (không ép thành hình vuông).
+  const rawPts = (Array.isArray(result?.points) ? result.points : []).filter(p => p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)) && Number.isFinite(Number(p.z)));
+  const sortedZ = rawPts.map(p => Number(p.z));
+  const minZ = sortedZ.length ? Math.min(...sortedZ) : 0;
+  const maxZ = sortedZ.length ? Math.max(...sortedZ) : 0;
+  const zTol = Math.max(0.001, (maxZ - minZ) * 0.05);
+  let base = rawPts.filter(p => Math.abs(Number(p.z) - minZ) <= zTol);
+  const cross = (p,q,r) => (q.x-p.x)*(r.y-p.y) - (q.y-p.y)*(r.x-p.x);
+  const validConvex = pts => {
+    if (pts.length!==4) return false;
+    const signs=pts.map((p,i)=>cross(p,pts[(i+1)%4],pts[(i+2)%4]));
+    return signs.every(v=>v>0.0001)||signs.every(v=>v< -0.0001);
+  };
+  if (base.length===4) {
+    const cx=base.reduce((a,p)=>a+Number(p.x),0)/4, cy=base.reduce((a,p)=>a+Number(p.y),0)/4;
+    base=base.slice().sort((p,q)=>Math.atan2(p.y-cy,p.x-cx)-Math.atan2(q.y-cy,q.x-cx));
+    if (!validConvex(base)) base=[];
+  } else base=[];
+  let baseXY;
+  if (base.length===4 && !regular) {
+    const cx=base.reduce((a,p)=>a+Number(p.x),0)/4, cy=base.reduce((a,p)=>a+Number(p.y),0)/4;
+    const maxSpan=Math.max(...base.map(p=>Math.hypot(p.x-cx,p.y-cy)))*2 || 1;
+    const factor=sideBig/maxSpan*Math.SQRT2;
+    baseXY=base.map(p=>({x:(Number(p.x)-cx)*factor,y:(Number(p.y)-cy)*factor}));
+  } else if (!regular && !largeGiven && base.length!==4) {
+    // Tứ giác lồi minh họa, không giả định đáy là hình vuông nếu đề không nói 'đều'.
+    baseXY=[[-2,-1.8],[2.2,-1.6],[1.9,1.8],[-1.8,2.0]].map(([x,y])=>({x:x*sideBig/4,y:y*sideBig/4}));
+  } else {
+    const a=sideBig/2;
+    baseXY=[[-a,-a],[a,-a],[a,a],[-a,a]].map(([x,y])=>({x,y}));
+  }
+  const centerX=baseXY.reduce((n,p)=>n+p.x,0)/4, centerY=baseXY.reduce((n,p)=>n+p.y,0)/4;
+  const ids=['A','B','C','D']; const upperIds=["A'","B'","C'","D'"];
+  const points=[...baseXY.map((p,i)=>({id:ids[i],label:ids[i],x:p.x,y:p.y,z:0,renderPoint:true})),
+    ...baseXY.map((p,i)=>({id:upperIds[i],label:upperIds[i],x:centerX+(p.x-centerX)*ratio,y:centerY+(p.y-centerY)*ratio,z:height,renderPoint:true}))];
+  const faces=[
+    {id:'frustum_bottom',name:'Đáy lớn',pointIds:['D','C','B','A'],color:'#c4b5fd',opacity:0.18},
+    {id:'frustum_top',name:'Đáy nhỏ',pointIds:["A'","B'","C'","D'"],color:'#fde68a',opacity:0.18},
+    ...ids.map((id,i)=>({id:`frustum_side_${i}`,name:`Mặt bên ${i+1}`,
+      pointIds:[id,ids[(i+1)%4],upperIds[(i+1)%4],upperIds[i]],
+      color:['#a7f3d0','#bfdbfe','#ddd6fe','#fbcfe8'][i],opacity:0.19}))
+  ];
+  const edges=[...ids.map((id,i)=>[id,ids[(i+1)%4]]),
+    ...upperIds.map((id,i)=>[id,upperIds[(i+1)%4]]),...ids.map((id,i)=>[id,upperIds[i]])];
+  const lines=edges.map(([p1Id,p2Id],i)=>({id:`frustum_edge_${i}`,p1Id,p2Id,type:'segment',style:'solid',renderEdge:true}));
+  const SBottom=sideBig*sideBig, STop=sideSmall*sideSmall;
+  const solution = (missing.length ? `**Lưu ý:** Đề chưa cho ${missing.join(', ')}; các giá trị còn thiếu trong mô hình chỉ dùng để minh họa, không được coi là dữ kiện bài toán.\n\n` : '')
+    + `### Hình chóp cụt có đáy tứ giác\n\nHai đáy song song và đồng dạng: ABCD và A'B'C'D'. `
+    + `Mỗi mặt bên là hình thang: ABB'A', BCC'B', CDD'C', DAA'D'.\n\n`
+    + `Chiều cao mô hình: $h=${height}$. Tỉ số vị tự từ đáy lớn đến đáy nhỏ: $k=${ratio.toFixed(4)}$.\n\n`
+    + (regular ? `Với chóp cụt tứ giác đều: $a=${sideBig}$, $b=${sideSmall}$; $S_1=a^2=${SBottom}$ và $S_2=b^2=${STop}$.\n\n` : '')
+    + `**Công thức thể tích:** $$V=\\frac{h}{3}\\left(S_1+S_2+\\sqrt{S_1S_2}\\right).$$`
+    + (regular && missing.length===0 ? `\n\nThay số: $V=${(height*(SBottom+STop+Math.sqrt(SBottom*STop))/3).toFixed(3)}\\,\\mathrm{cm}^3$.` : '');
+  return {dimension:'3D',solidType:'pyramid_frustum',solidName:regular?'Hình chóp cụt tứ giác đều':'Hình chóp cụt đáy tứ giác',
+    baseShape:'polygon',baseSides:4,height,points,lines,faces,circles:[],solution,frustumDetails:{sideBig,sideSmall,height,regular,missing}};
+};
+
+
+// ===== GEOPLAY: BỘ DỰNG ĐỒ THỊ 2D NHIỀU HÀM SỐ (KHÔNG PHỤ THUỘC AI) =====
+// Chuyển công thức LaTeX và cách viết phân số tiếng Việt về đa thức có hệ số số học.
+// Ví dụ: y=-\\frac{1}{2}x^{2}, y=−1/2x², y=−½x² đều thành y=-0.5x^2.
+const normalizeGraphMath2D = (value) => {
+  let text = String(value || '').normalize('NFC')
+    .replace(/[−–—]/g, '-').replace(/[“”]/g, '"')
+    .replace(/\\\\(?=(?:dfrac|tfrac|cfrac|frac))/g, '\\')
+    .replace(/\\(?:displaystyle|textstyle|scriptstyle|scriptscriptstyle)/g, '')
+    .replace(/\\left|\\right/g, '')
+    .replace(/\\\(/g, '(').replace(/\\\)/g, ')')
+    .replace(/\\\[/g, '[').replace(/\\\]/g, ']')
+    .replace(/x\s*\^\s*\{\s*([234])\s*\}/gi, 'x^$1')
+    .replace(/\\(?:cdot|times)/g, '*')
+    .replace(/\u00bd/g, '0.5').replace(/\u00bc/g, '0.25').replace(/\u00be/g, '0.75')
+    .replace(/(\d),(\d)/g, '$1.$2');
+  // Hỗ trợ \frac{1}{2}, \dfrac{1}{2}, \frac12, kể cả dấu âm ở tử số.
+  const fraction = /\\(?:dfrac|tfrac|cfrac|frac)\s*(?:\{\s*([+-]?\d+(?:\.\d+)?)\s*\}|([+-]?\d))\s*(?:\{\s*([+-]?\d+(?:\.\d+)?)\s*\}|([+-]?\d))/g;
+  text = text.replace(fraction, (whole,numeratorA,numeratorB,denominatorA,denominatorB) => {
+    const numerator = Number(numeratorA ?? numeratorB);
+    const denominator = Number(denominatorA ?? denominatorB);
+    return Number.isFinite(numerator) && Number.isFinite(denominator) && denominator !== 0 ? String(numerator / denominator) : whole;
+  });
+  // Dạng hệ số 1/2x², 1 / 2 * x² (chỉ thay khi phân số gắn với biến x).
+  text = text.replace(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)(?=\s*\*?\s*x(?:\s|\^|[²³]|$))/gi,
+    (whole,a,b) => Number(b) !== 0 ? String(Number(a) / Number(b)) : whole);
+  // Ký hiệu (1/2)x² và -(1/2)x² xuất hiện trong đề in.
+  text = text.replace(/\(\s*([+-]?\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*\)(?=\s*\*?\s*x)/gi,
+    (whole,a,b) => Number(b) !== 0 ? String(Number(a) / Number(b)) : whole);
+  return text;
+};
+const cleanLocalGraphExpression = (value) => normalizeGraphMath2D(value)
+  .replace(/\s+/g, ' ')
+  .trim().replace(/[.,;:!?]+$/g, '').trim();
+const extractFunctionExpressions2D = (request) => {
+  const normalized = normalizeGraphMath2D(request).toLowerCase();
+  const regex = /(?:y|f\s*\(\s*x\s*\))\s*=\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)?\s*\*?\s*x\s*(?:(?:\^\s*\d+|[²³⁴])(?:\s*[+-]\s*(?:\d+(?:\.\d*)?|\.\d+))?x?(?:\s*[+-]\s*(?:\d+(?:\.\d*)?|\.\d+))?|\s*[+-]\s*(?:\d+(?:\.\d*)?|\.\d+))?/g;
+  const raw = [...normalized.matchAll(regex)].map(match => cleanLocalGraphExpression(match[0])).filter(Boolean);
+  return raw.filter((expression,index,all)=>index===all.findIndex(other=>other.toLowerCase().replace(/\s+/g,'')===expression.toLowerCase().replace(/\s+/g,'')));
+};
+const isGraphDrawingRequest2D = request => /(?:đồ\s*thị|parabol|parabola|vẽ\s*(?:đường\s*thẳng|hàm\s*số)|trên\s*cùng\s*(?:một\s*)?(?:mặt\s*phẳng|hệ\s*trục)|oxy)/i.test(String(request || ''));
+const parseLocalFunctionExpression = (expression) => {
+  const cleaned = cleanLocalGraphExpression(expression);
+  const compact = cleaned.toLowerCase().replace(/\s+/g,'').replace(/−/g,'-')
+    .replace(/^f\(x\)=/, 'y=');
+  const num = '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)';
+  const read = token => token === undefined || token === '' || token === '+' ? 1 : token === '-' ? -1 : Number(token);
+  const lin = compact.match(new RegExp('^y=(' + num + '|[+-])?\\*?x((' + num + '))?$'));
+  if (lin) {
+    const a=read(lin[1]),b=lin[2] ? Number(lin[2]) : 0;
+    if(Number.isFinite(a)&&Number.isFinite(b))return {family:'linear',expression:cleaned,a,b};
+  }
+  const quad = compact.match(new RegExp('^y=(' + num + '|[+-])?\\*?x(?:\\^2|²)((' + num + '|[+-])x)?((' + num + '))?$'));
+  if(quad){
+    const a=read(quad[1]);const b=quad[2] ? read(quad[3]) : 0;const c=quad[4]?Number(quad[4]):0;
+    if(Number.isFinite(a)&&a!==0&&Number.isFinite(b)&&Number.isFinite(c))
+      return {family:b===0&&c===0?'quadratic_origin':'quadratic',expression:cleaned,a,b,c};
+  }
+  return null;
+};
+const findRequestedOrdinate2D = (request) => {
+  const value = String(request || '').normalize('NFC').replace(/[−–]/g, '-');
+  const match = value.match(/tung\s*độ\s*(?:bằng|là|=)\s*([+-]?\s*\d+(?:[.,]\d+)?)/i);
+  if (!match) return null;
+  const number = Number(match[1].replace(/\s+/g,'').replace(',','.'));
+  return Number.isFinite(number) ? number : null;
+};
+const findQuadraticPointsForOrdinate2D = (specs, ordinate) => {
+  const q=specs.find(spec => ['quadratic','quadratic_origin'].includes(spec.family));
+  if(!q || !Number.isFinite(ordinate) || Math.abs(q.a)<1e-12) return [];
+  const a=q.a,b=q.b||0,c=(q.c||0)-ordinate;
+  const delta=b*b-4*a*c;
+  if(delta < -1e-10)return [];
+  const xs=delta < 1e-10?[-b/(2*a)]:[(-b-Math.sqrt(delta))/(2*a),(-b+Math.sqrt(delta))/(2*a)];
+  return xs.map(x=>({x,y:ordinate})).filter(point=>Number.isFinite(point.x)).sort((p,q)=>p.x-q.x);
+};
+const buildMultiFunctionGraph2D = (request) => {
+  const expressions = extractFunctionExpressions2D(request);
+  if (!expressions.length) return null;
+  const specs = expressions.map(parseLocalFunctionExpression).filter(Boolean);
+  if (!specs.length) return null;
+  const requestedOrdinate = findRequestedOrdinate2D(request);
+  const asksForIntersection = /(?:giao\s*điểm|tọa\s*độ\s*giao|điểm\s*chung|giao\s*nhau|cắt\s*nhau)/i.test(String(request || ''));
+  specs.forEach(spec => { spec.showIntersections = asksForIntersection; });
+  if (requestedOrdinate !== null) {
+    const targetQuadratic=specs.find(spec=>spec.family==='quadratic'||spec.family==='quadratic_origin');
+    if(targetQuadratic) targetQuadratic.requestedOrdinate=requestedOrdinate;
+  }
+  const graphColors = ['#b91c1c', '#1d4ed8', '#15803d', '#7c3aed', '#c2410c', '#0e7490'];
+  const points = [];
+  const lines = [];
+  const valueTables = [];
+  specs.forEach((spec, shapeIndex) => {
+    const color = graphColors[shapeIndex % graphColors.length];
+    const xs = spec.family === 'linear' ? [-4, 4] : [-3, -2, -1, 0, 1, 2, 3];
+    const rows = xs.map(x => {
+      const y = spec.family === 'linear' ? (spec.a * x + spec.b) : (spec.a * x * x + (spec.b || 0) * x + (spec.c || 0));
+      return { x, y };
+    }).filter(row => Number.isFinite(row.y));
+    valueTables.push({ expression: spec.expression, rows });
+    const ids = rows.map((row, pointIndex) => {
+      const id = `local_graph_${shapeIndex}_${pointIndex}`;
+      points.push({ id, label: '', x: row.x * GRID_SIZE, y: -row.y * GRID_SIZE, z: 0, type: 'free', renderPoint: false, renderLabel: false, labelAngle: -45, shapeIndex, shapeId: `local_shape_${shapeIndex + 1}` });
+      return id;
+    });
+    if (spec.family === 'linear' && ids.length >= 2) {
+      lines.push({ id: `local_graph_line_${shapeIndex}`, type: 'segment', p1Id: ids[0], p2Id: ids[1], relation: 'function_graph', color, width: 2, lineStyle: 'solid', curveType: 'linear', curveId: `curve_${shapeIndex + 1}`, shapeIndex, shapeId: `local_shape_${shapeIndex + 1}` });
+    } else if ((spec.family === 'quadratic_origin' || spec.family === 'quadratic') && ids.length >= 2) {
+      ids.slice(0, -1).forEach((id, i) => {
+        lines.push({ id: `local_graph_quad_${shapeIndex}_${i}`, type: 'segment', p1Id: id, p2Id: ids[i + 1], relation: 'function_graph', color, width: 2, lineStyle: 'solid', curveType: i === 0 ? 'parabola' : 'parabola_helper', curveA: spec.a, curveB: spec.b || 0, curveC: spec.c || 0, curveId: `curve_${shapeIndex + 1}`, shapeIndex, shapeId: `local_shape_${shapeIndex + 1}` });
+      });
+    }
+  });
+  if (!points.length || !lines.length) return null;
+
+  let solution = '## Vẽ các đồ thị trên cùng hệ trục tọa độ Oxy\n\n';
+  valueTables.forEach((table, index) => {
+    const xs = table.rows.map(row => row.x);
+    const ys = table.rows.map(row => {
+      const rounded = Math.round(row.y * 1000) / 1000;
+      return Number.isInteger(rounded) ? String(rounded) : String(rounded);
+    });
+    const displayMath = specs[index]?.family === 'quadratic_origin' && Math.abs(specs[index].a + 0.5) < 1e-12
+      ? 'y=-\\frac{1}{2}x^2' : table.expression;
+    solution += `### Đồ thị ${index + 1}: $${displayMath}$\n\n`;
+    solution += `| x | ${xs.join(' | ')} |\n`;
+    solution += `|---|${xs.map(() => '---').join('|')}|\n`;
+    solution += `| y | ${ys.join(' | ')} |\n\n`;
+  });
+
+  if (specs.length >= 2 && asksForIntersection) {
+    const q = specs.find(spec => spec.family === 'quadratic_origin' || spec.family === 'quadratic');
+    const l = specs.find(spec => spec.family === 'linear');
+    if (q && l) {
+      const A = q.a;
+      const B = (q.b || 0) - l.a;
+      const C = (q.c || 0) - l.b;
+      const delta = B * B - 4 * A * C;
+      solution += '## Giao điểm của hai đồ thị\n\n';
+      solution += `Ta giải phương trình hoành độ giao điểm:\n\n$$${q.expression.replace(/^y\s*=\s*/i, '')} = ${l.expression.replace(/^y\s*=\s*/i, '')}.$$\n\n`;
+      solution += `Suy ra:\n\n$$${A}x^2 ${B >= 0 ? '+' : '-'} ${Math.abs(B)}x ${C >= 0 ? '+' : '-'} ${Math.abs(C)} = 0.$$\n\n`;
+      if (delta < 0) {
+        solution += `Vì $\\Delta = ${delta} < 0$ nên hai đồ thị không cắt nhau.`;
+      } else {
+        const sqrtDelta = Math.sqrt(delta);
+        const intersectionXs = [(-B + sqrtDelta) / (2 * A), (-B - sqrtDelta) / (2 * A)].sort((a, b) => a - b);
+        const x1 = intersectionXs[0];
+        const x2 = intersectionXs[1];
+        const y1 = l.a * x1 + l.b;
+        const y2 = l.a * x2 + l.b;
+        const fmt = (v) => {
+          const n = Math.round(v * 1000) / 1000;
+          return Number.isInteger(n) ? String(n) : String(n);
+        };
+        if (Math.abs(x1 - x2) < 1e-9) {
+          solution += `Vì $\\Delta = 0$ nên hai đồ thị tiếp xúc nhau tại điểm $I(${fmt(x1)}; ${fmt(y1)})$.`;
+        } else {
+          solution += `Vì $\\Delta = ${fmt(delta)} > 0$ nên phương trình có hai nghiệm:\n\n$$x_1=${fmt(x1)},\\quad x_2=${fmt(x2)}.$$\n\n`;
+          solution += `Thay vào ${l.expression}, ta được các giao điểm: $A(${fmt(x1)}; ${fmt(y1)})$ và $B(${fmt(x2)}; ${fmt(y2)})$.`;
+        }
+      }
+    }
+  }
+
+  if (requestedOrdinate !== null) {
+    const targetPoints=findQuadraticPointsForOrdinate2D(specs,requestedOrdinate);
+    const ordinateText=String(requestedOrdinate);
+    solution += `\n\n## Các điểm trên (P) có tung độ $${ordinateText}$\n\n`;
+    if (!targetPoints.length) solution += `Không có điểm thực nào trên (P) có tung độ $${ordinateText}$.`;
+    else {
+      solution += `Ta thay $y=${ordinateText}$ vào phương trình parabol và giải theo $x$.\n\n`;
+      solution += `Kết quả: ${targetPoints.map(p=>`$(${Math.round(p.x*1000)/1000}; ${ordinateText})$`).join(' và ')}.`;
+    }
+  }
+  return { points, lines, solution, expressions, specs };
+};
+
+// Canvas function renderer: each expression is sampled independently in world coordinates.
+// This does not depend on AI-generated points, labels, or polyline connectivity.
+const getFunctionValue2D = (spec,x) => spec.family==='linear' ? spec.a*x+spec.b : spec.a*x*x+(spec.b||0)*x+(spec.c||0);
+const findQuadraticLineIntersections2D=(specs)=>{
+  const q=specs.find(f=>f.family==='quadratic'||f.family==='quadratic_origin');
+  const l=specs.find(f=>f.family==='linear');
+  if(!q||!l)return [];
+  const A=q.a,B=(q.b||0)-l.a,C=(q.c||0)-l.b;
+  const D=B*B-4*A*C;if(!(D>=0)||!Number.isFinite(D)||Math.abs(A)<1e-10)return [];
+  const square=Math.sqrt(D), xs=D<1e-12?[-B/(2*A)]:[(-B-square)/(2*A),(-B+square)/(2*A)];
+  return xs.map(x=>({x,y:l.a*x+l.b})).filter(p=>Number.isFinite(p.x)&&Number.isFinite(p.y)).sort((a,b)=>a.x-b.x);
+};
+const computeGraphFrame2D=(specs,width,height)=>{
+  const hits=specs.some(spec=>spec.showIntersections) ? findQuadraticLineIntersections2D(specs) : [];
+  let xs=hits.length?hits.map(p=>p.x):[-3,3],ys=hits.length?hits.map(p=>p.y):[-4,3];
+  for(const spec of specs) {
+    for(const sampleX of [-3,0,3]) {
+      const sampleY=getFunctionValue2D(spec,sampleX);
+      if(Number.isFinite(sampleY)&&Math.abs(sampleY)<100) {xs.push(sampleX);ys.push(sampleY);}
+    }
+  }
+  for(const q of specs.filter(f=>f.family!=='linear')){
+    const vertexX=-(q.b||0)/(2*q.a), vertexY=getFunctionValue2D(q,vertexX);
+    if(Number.isFinite(vertexX)&&Number.isFinite(vertexY)){xs.push(vertexX);ys.push(vertexY);}
+    if(Number.isFinite(q.requestedOrdinate))
+      for(const dot of findQuadraticPointsForOrdinate2D(specs,q.requestedOrdinate)){xs.push(dot.x);ys.push(dot.y);}
+  }
+  xs.push(0);ys.push(0);
+  const minX=Math.max(-100,Math.min(...xs)-1.25),maxX=Math.min(100,Math.max(...xs)+1.25);
+  const minY=Math.max(-100,Math.min(...ys)-1.5),maxY=Math.min(100,Math.max(...ys)+1.5);
+  const margin=Math.max(24,Math.min(54,Math.min(width,height)*.12));
+  const scale=Math.min(3,Math.max(.12,Math.min((width-2*margin)/(Math.max(2,maxX-minX)*GRID_SIZE),(height-2*margin)/(Math.max(2,maxY-minY)*GRID_SIZE))));
+  const centerX=(minX+maxX)/2,centerY=(minY+maxY)/2;
+  return {scale,offset:{x:width/2-centerX*GRID_SIZE*scale,y:height/2+centerY*GRID_SIZE*scale}};
+};
+const paintFunctionGraphs2D=(ctx,specs,viewport,viewOffset,viewScale)=>{
+  if(!Array.isArray(specs)||!specs.length||!(viewScale>0))return;
+  const width=Number(viewport?.width)||0,height=Number(viewport?.height)||0;
+  if(width<5||height<5)return;
+  const colors=['#b91c1c','#1d4ed8','#15803d','#7c3aed','#c2410c','#0e7490'];
+  const left=-viewOffset.x/viewScale,right=(width-viewOffset.x)/viewScale;
+  const top=-viewOffset.y/viewScale,bottom=(height-viewOffset.y)/viewScale;
+  const count=Math.max(220,Math.min(1600,Math.ceil(width/1.8)));
+  ctx.save();ctx.beginPath();ctx.rect(left,top,right-left,bottom-top);ctx.clip();
+  for(let j=0;j<specs.length;j++){
+    const spec=specs[j],c=colors[j%colors.length];
+    ctx.beginPath();let started=false;
+    for(let i=0;i<=count;i++){
+      const x=left+(right-left)*i/count,realX=x/GRID_SIZE;
+      const realY=getFunctionValue2D(spec,realX),y=-realY*GRID_SIZE;
+      if(!Number.isFinite(y)||Math.abs(y)>1e8){started=false;continue;}
+      if(!started)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+      started=true;
+    }
+    ctx.strokeStyle=c;ctx.lineWidth=2.9/viewScale;ctx.lineJoin='round';ctx.lineCap='round';ctx.setLineDash([]);ctx.stroke();
+  }
+  ctx.restore();
+  // Coordinates and intersections, computed from the actual equations.
+  const hits=specs.some(spec=>spec.showIntersections) ? findQuadraticLineIntersections2D(specs) : [];
+  for(let i=0;i<hits.length;i++){
+    const hit=hits[i],x=hit.x*GRID_SIZE,y=-hit.y*GRID_SIZE;
+    if(x<left+10/viewScale||x>right-10/viewScale||y<top+10/viewScale||y>bottom-10/viewScale)continue;
+    ctx.save();ctx.beginPath();ctx.arc(x,y,4.5/viewScale,0,2*Math.PI);
+    ctx.fillStyle='#ea580c';ctx.strokeStyle='#fff';ctx.lineWidth=2/viewScale;ctx.fill();ctx.stroke();
+    const fmt=v=>String(Math.round(v*1000)/1000);
+    const label=`${hits.length===1?'I':String.fromCharCode(65+i)}(${fmt(hit.x)}; ${fmt(hit.y)})`;
+    ctx.font=`bold ${12/viewScale}px system-ui`;ctx.textAlign='left';ctx.textBaseline='bottom';
+    ctx.lineWidth=3.5/viewScale;ctx.strokeStyle='#ffffff';ctx.strokeText(label,x+9/viewScale,y-8/viewScale);
+    ctx.fillStyle='#9a3412';ctx.fillText(label,x+9/viewScale,y-8/viewScale);ctx.restore();
+  }
+  // Các điểm có tung độ yêu cầu trong đề (chẳng hạn y=-2 trên P).
+  const target=specs.find(s=>Number.isFinite(s.requestedOrdinate)&&s.family!=='linear');
+  if(target){
+    for(const dot of findQuadraticPointsForOrdinate2D(specs,target.requestedOrdinate)){
+      const x=dot.x*GRID_SIZE,y=-dot.y*GRID_SIZE;
+      if(x<left+8/viewScale||x>right-8/viewScale||y<top+8/viewScale||y>bottom-8/viewScale)continue;
+      const fmt=v=>String(Math.round(v*1000)/1000);
+      ctx.save();ctx.beginPath();ctx.arc(x,y,4.5/viewScale,0,2*Math.PI);
+      ctx.fillStyle='#15803d';ctx.strokeStyle='#fff';ctx.lineWidth=2/viewScale;ctx.fill();ctx.stroke();
+      const label=`(${fmt(dot.x)}; ${fmt(dot.y)})`;
+      ctx.font=`bold ${12/viewScale}px system-ui`;ctx.textAlign='left';ctx.textBaseline='bottom';
+      ctx.lineWidth=3.5/viewScale;ctx.strokeStyle='#ffffff';ctx.strokeText(label,x+8/viewScale,y-8/viewScale);
+      ctx.fillStyle='#166534';ctx.fillText(label,x+8/viewScale,y-8/viewScale);ctx.restore();
+    }
+  }
+  // Legend in the upper-left corner of the current viewport.
+  ctx.save();ctx.textAlign='left';ctx.textBaseline='top';ctx.font=`bold ${12/viewScale}px system-ui`;
+  specs.forEach((spec,j)=>{
+    const x=left+16/viewScale,y=top+(18+j*23)/viewScale;
+    const caption=spec.family==='quadratic_origin' && Math.abs(spec.a+0.5)<1e-12
+      ? 'y=−½x²' : spec.expression.replace(/\s+/g,'').replace(/\^2/g,'²');
+    ctx.strokeStyle='#fff';ctx.lineWidth=4/viewScale;ctx.strokeText(caption,x,y);
+    ctx.fillStyle=colors[j%colors.length];ctx.fillText(caption,x,y);
+  });ctx.restore();
+};
 // --- CHUẨN HÓA KẾT QUẢ AI NHIỀU HÌNH ---
 const detectAIDimensionFromPrompt = (prompt, fallback = '2d') => {
   const text = String(prompt || '').toLowerCase();
@@ -4306,7 +4680,7 @@ const normalizeAIGeometryBundle = (parsed, prompt = '', modeHint = '2d') => {
 const createEmptyGeometryState = (is3D = false) => ({
   points: [], userPoints: [], userLines: [], circles: [], userCircles: [],
   freehands: [], texts: [], angles: [], userPolygons: [], userImages: [],
-  faces: [], traces: [], solidName: '', userPointCounter: 1, isAIGenerated: false, isMultiShape: false,
+  faces: [], traces: [], functionGraphs: [], solidName: '', userPointCounter: 1, isAIGenerated: false, isMultiShape: false,
   is3DGenerated: Boolean(is3D), hiddenElements: []
 });
 
@@ -4596,10 +4970,11 @@ function App() {
         const width = Number(rect?.width) || 0, height = Number(rect?.height) || 0;
         if (width < 120 || height < 120) return; // chờ tab Canvas hiện trở lại
         const points = pending.points.filter(p => Number.isFinite(p.x) && Number.isFinite(p.y));
-        if (pending.isGraph || points.length === 0) {
-          // Đồ thị luôn giữ gốc O tại trung tâm, không thay đổi hệ tọa độ Oxy.
-          setViewScale(1);
-          setViewOffset({ x: width / 2, y: height / 2 });
+        if (pending.isGraph && pending.graphSpecs?.length) {
+          const frame=computeGraphFrame2D(pending.graphSpecs,width,height);
+          setViewScale(frame.scale);setViewOffset(frame.offset);
+        } else if (pending.isGraph || points.length === 0) {
+          setViewScale(1);setViewOffset({ x: width/2,y:height/2 });
         } else {
           const xs = points.map(p => p.x), ys = points.map(p => p.y);
           const minX = Math.min(...xs), maxX = Math.max(...xs);
@@ -5227,15 +5602,67 @@ const [draggedPoint, setDraggedPoint] = useState(null); const [draggedText, setD
     stateRef.current = nextState; setState(nextState); if (geometryViewMode === '3d') { geometry3DStateRef.current = nextState; setGeometry3DState(nextState); } else { geometry2DStateRef.current = nextState; setGeometry2DState(nextState); imageEditMode2DRef.current = true; setImageEditMode2D(true); } pushStateToHistory(nextState); setSelectedImageId(id); setActiveTool('move'); activeToolRef.current = 'move'; setToastMessage(geometryViewMode === '3d' ? 'Đã dán ảnh clipboard lên mặt phẳng dựng 3D.' : 'Đã dán ảnh clipboard vào khung vẽ 2D.'); setTimeout(() => setToastMessage(''), 2200);
   };
 
+  // Commit 2D graphs as equations, not as scattered points returned by AI.
+  // Kept outside the Gemini branch so typed exercises and camera exercises share one renderer.
+  const showActualFunctionGraph2D=(localGraph,solutionText='')=>{
+    const nextState={...createEmptyGeometryState(false),
+      points:localGraph.points,userLines:localGraph.lines,functionGraphs:localGraph.specs,
+      isAIGenerated:true,isMultiShape:localGraph.specs.length>1,is3DGenerated:false,hiddenElements:[]};
+    geometry2DStateRef.current=nextState;stateRef.current=nextState;
+    setState(nextState);setGeometry2DState(nextState);
+    setHistory2D(prev=>[...prev,JSON.stringify(nextState)]);setRedoStack2D([]);
+    setShowCoordinateGrid2D(true);
+    try{localStorage.setItem('shape_lab_oxy_grid_2d','true');}catch(_){}
+    pendingAIFitRef.current={mode:'2d',points:[],isGraph:true,graphSpecs:localGraph.specs};
+    setGeometryViewMode('2d');setViewScale(1);
+    setAiSolution(normalizeAISolutionLayout(solutionText || localGraph.solution));
+    setMindmapData(null);setDocxFileBlob(null);
+    setSolutionViewMode('markdown');setIsSidebarOpen(true);
+    setMobileTab('draw');
+    setAiMessage(`Đã vẽ ${localGraph.specs.length} đồ thị bằng phương trình trên cùng hệ trục Oxy.`);
+    closeAIModal();
+  };
   const handleAISubmit = async () => {
     if (!aiInputText.trim() && !aiSelectedFile && !aiProgramImage) return;
+    // Nhập đề bằng chữ: vẽ bằng bộ dựng hình học độc lập với Gemini.
+    // Khi đề rõ ràng yêu cầu đồ thị Oxy thì ưu tiên 2D dù tab AI đang ở Đại số.
+    if(!aiSelectedFile&&!aiProgramImage&&isGraphDrawingRequest2D(aiInputText)){
+      const graph=buildMultiFunctionGraph2D(aiInputText);
+      if(graph&&graph.specs.length){showActualFunctionGraph2D(graph);return;}
+    }
+    // Chóp cụt tứ giác được dựng bằng tọa độ thật ngay trong ứng dụng, không phụ
+    // thuộc Gemini có tạo đủ 8 đỉnh/6 mặt hay không. Ảnh đề vẫn được AI đọc trước.
+    if (aiSubject === 'geometry' && !aiSelectedFile && !aiProgramImage
+        && isQuadrilateralFrustumRequest(aiInputText)) {
+      try {
+        const model = buildQuadrilateralFrustum3D(aiInputText);
+        const nextState = {
+          ...createEmptyGeometryState(true), points:model.points,
+          userLines:model.lines.map(l=>({ ...l, id:`ai_${l.id}`, lineStyle:l.style, renderEdge:false })),
+          faces:model.faces, solidName:model.solidName, solidType:model.solidType,
+          isAIGenerated:true, is3DGenerated:true, hiddenElements:[]
+        };
+        geometry3DStateRef.current=nextState;
+        stateRef.current=nextState;
+        setGeometry3DState(nextState); setState(nextState);
+        setHistory3D(prev=>[...prev,JSON.stringify(nextState)]); setRedoStack3D([]);
+        setGeometryViewMode('3d');
+        setGeometry3DViewState(prev=>({ ...default3DViewState, restoreToken:Number(prev.restoreToken||0)+1 }));
+        setReset3DViewToken(v=>v+1);
+        setAiSolution(normalizeAISolutionLayout(model.solution)); setMindmapData(null); setDocxFileBlob(null);
+        setSolutionViewMode('markdown'); setIsSidebarOpen(true); setMobileTab('draw');
+        setAiMessage('Đã dựng chóp cụt tứ giác với 8 đỉnh, 12 cạnh và 6 mặt.');
+        closeAIModal();
+        return;
+      } catch(error) { setAiMessage(`Không thể dựng chóp cụt: ${error.message}`); return; }
+    }
     const keyToUse = customApiKey || apiKey;
     if (!keyToUse) { setAiMessage('Lỗi: Vui lòng nhập API Key trên thanh công cụ phía trên trước khi gọi AI.'); return; }
 
     setIsAIProcessing(true); setAiMessage('Đang phân tích hình học và giải bài toán...');
     try {
       let parts = [];
-      const textToSend = aiInputText.trim() ? aiInputText : (aiSubject === 'algebra' ? 'Hãy đọc chính xác bài tập Đại số trong ảnh và giải thích từng bước để em tự học.' : (aiDrawMode === '3d' ? "Hãy đọc đề bài hình học không gian trong ảnh, dựng mô hình 3D tương ứng và cung cấp lời giải chi tiết." : "Hãy đọc đề bài hình học trong ảnh, vẽ hình phẳng tương ứng và cung cấp lời giải chi tiết."));
+      const textToSend = aiInputText.trim() ? aiInputText : (aiSubject === 'algebra' ? 'Hãy đọc chính xác bài tập Đại số trong ảnh và giải thích từng bước để em tự học.' : (aiDrawMode === '3d' ? "Hãy đọc đề bài hình học không gian trong ảnh, dựng mô hình 3D tương ứng và cung cấp lời giải chi tiết. Nếu đề bài yêu cầu hình chóp cụt thì phải dựng đúng hình chóp cụt theo loại đáy, kích thước và tên điểm được nêu." : "Hãy đọc đề bài hình học trong ảnh, vẽ hình phẳng tương ứng và cung cấp lời giải chi tiết."));
       parts.push({ text: textToSend });
       if (aiProgramImage) {
         parts.push({ inlineData: { mimeType: aiProgramImage.mimeType, data: aiProgramImage.data } });
@@ -5252,8 +5679,8 @@ const [draggedPoint, setDraggedPoint] = useState(null); const [draggedText, setD
           : 'Trình bày lời giải đầy đủ, rõ ràng và kiểm tra đáp số.';
         const algebraPayload = {
           contents: [{ role: 'user', parts }],
-          systemInstruction: { parts: [{ text: `Bạn là trợ giảng Toán ${educationLevel} dành cho học sinh tự học. Đọc chính xác đề bài từ ảnh hoặc văn bản; nếu ảnh không rõ, nêu rõ phần chưa đọc được, không đoán dữ kiện. Giải bài Đại số: phương trình, hệ phương trình, bất đẳng thức, biến đổi biểu thức, hàm số và bài toán có lời văn. ${learningInstruction} Trình bày Markdown, dùng $...$ hoặc $$...$$ cho LaTeX; hệ phương trình dùng môi trường cases với hai dấu gạch chéo ngược phân hàng. Gồm mục Phân tích đề, Cách làm, Kiểm tra kết quả và Tự luyện ngắn. Chỉ dùng kiến thức phù hợp ${educationLevel}; không tự vẽ hình không liên quan. Chỉ trả JSON gồm trường solution là chuỗi Markdown.` }] },
-          generationConfig: { responseMimeType: 'application/json', responseSchema: { type: 'OBJECT', properties: { solution: { type: 'STRING' } }, required: ['solution'] } }
+          systemInstruction: { parts: [{ text: `Bạn là trợ giảng Toán ${educationLevel} dành cho học sinh tự học. Đọc chính xác đề bài từ ảnh hoặc văn bản; nếu ảnh không rõ, nêu rõ phần chưa đọc được, không đoán dữ kiện. Giải bài Đại số: phương trình, hệ phương trình, bất đẳng thức, biến đổi biểu thức, hàm số và bài toán có lời văn. ${learningInstruction} Trình bày Markdown, dùng $...$ hoặc $$...$$ cho LaTeX; hệ phương trình dùng môi trường cases với hai dấu gạch chéo ngược phân hàng. Gồm mục Phân tích đề, Cách làm, Kiểm tra kết quả và Tự luyện ngắn. Chỉ dùng kiến thức phù hợp ${educationLevel}; không tự vẽ hình không liên quan. Nếu ảnh chứa yêu cầu vẽ đồ thị, chép NGUYÊN VĂN mọi phương trình y=... vào graphExpressions theo thứ tự xuất hiện. Chỉ trả JSON có trường solution (chuỗi Markdown) và trường graphExpressions (mảng chuỗi phương trình, để trống nếu không có đồ thị).` }] },
+          generationConfig: { responseMimeType: 'application/json', responseSchema: { type: 'OBJECT', properties: { solution: { type: 'STRING' }, graphExpressions: { type:'ARRAY', items:{type:'STRING'} } }, required: ['solution'] } }
         };
         const algebraResponse = await fetchWithFailoverAndBackoff(algebraPayload, keyToUse, selectedModel);
         if (!algebraResponse?.ok) {
@@ -5267,6 +5694,11 @@ const [draggedPoint, setDraggedPoint] = useState(null); const [draggedText, setD
         try { parsed = JSON.parse(cleaned); }
         catch (error) { throw new Error('AI trả về lời giải không đúng định dạng. Hãy thử lại.'); }
         if (typeof parsed.solution !== 'string' || !parsed.solution.trim()) throw new Error('AI chưa trả về lời giải Đại số hợp lệ.');
+        const algebraGraphText = [aiInputText, ...(Array.isArray(parsed.graphExpressions) ? parsed.graphExpressions : []), parsed.solution].join('\n');
+        if (isGraphDrawingRequest2D(algebraGraphText)) {
+          const graph = buildMultiFunctionGraph2D(algebraGraphText);
+          if (graph?.specs.length) { showActualFunctionGraph2D(graph, parsed.solution); return; }
+        }
         setAiSolution(normalizeAISolutionLayout(parsed.solution));
         setMindmapData(null); setDocxFileBlob(null);
         setSolutionViewMode('markdown'); setIsSidebarOpen(true);
@@ -5292,6 +5724,9 @@ CHẾ ĐỘ DỰNG HÌNH 3D TƯƠNG TÁC (BẮT BUỘC):
 - Chỉ phần cạnh thật sự nằm sau một mặt khác theo hướng nhìn mới được chương trình biểu diễn bằng nét đứt. Cạnh thuộc đường bao ngoài không được coi là cạnh khuất.
 - HỖ TRỢ BẮT BUỘC ba khối tròn xoay: hình cầu (sphere), hình trụ tròn xoay (cylinder) và hình nón (cone). Khi người dùng yêu cầu một trong ba khối này, phải đặt solidType lần lượt là "sphere", "cylinder" hoặc "cone".
 - HỖ TRỢ BẮT BUỘC hình chóp cụt (pyramid_frustum/truncated_pyramid) và hình nón cụt (cone_frustum/truncated_cone). Luôn đặt thêm baseShape là "polygon" hoặc "circle", đồng thời đặt height > 0 và mô tả rõ đáy lớn ở z=0, đáy nhỏ ở z=height.
+- Nếu người dùng yêu cầu hình chóp cụt, PHẢI đọc đúng loại đáy (tam giác, tứ giác đều, ngũ giác đều hoặc đa giác n cạnh), kích thước đáy lớn, kích thước đáy nhỏ, chiều cao và tên điểm theo đề bài. Nếu đề không cho tên điểm, tự đặt đáy lớn là ABCD... và đáy nhỏ song song là A'B'C'D'....
+- Với hình chóp cụt đều: hai đáy phải đồng dạng, song song; các cạnh tương ứng của hai đáy phải song song; các cạnh bên tương ứng phải bằng nhau. Ưu tiên đặt tâm đáy lớn gần gốc O để hình cân giữa và dễ quan sát.
+- Khi dựng hình chóp cụt, ưu tiên trả về đầy đủ 2 đáy và các mặt bên trong faces; lines chỉ cần các cạnh thật sự cần thiết để hiển thị rõ hình. Không trả về đường chéo phụ trong các mặt.
 - THUẬT TOÁN HÌNH CHÓP CỤT ĐÁY ĐA GIÁC: chọn n >= 3; tạo tâm O1 của đáy lớn và O2 của đáy nhỏ trên cùng trục; tạo đáy lớn A_i theo thứ tự vòng quanh đa giác tại z=0; tạo đáy nhỏ B_i = O2 + k(A_i - O1) với 0 < k < 1 tại z=height. Với đa giác đều, dùng A_i = O1 + R(cos(theta_i), sin(theta_i), 0), theta_i = theta0 + 2*pi*i/n. Tạo đúng hai mặt đáy [A1...An], [Bn...B1] và n mặt bên tứ giác [A_i,A_(i+1),B_(i+1),B_i], lấy chỉ số vòng về 1 sau n. Không tạo đường chéo trong mặt bên.
 - THUẬT TOÁN HÌNH CHÓP CỤT ĐÁY ĐA GIÁC BẤT KỲ: đáy lớn là đa giác lồi A1...An theo thứ tự ngược chiều kim đồng hồ; đáy nhỏ là ảnh vị tự cùng tâm O1 hoặc một đa giác đồng dạng song song có các đỉnh tương ứng B_i. Phải bảo đảm các cạnh tương ứng A_iA_(i+1) và B_iB_(i+1) song song.
 - THUẬT TOÁN HÌNH NÓN CỤT ĐÁY HÌNH TRÒN — PHẢI TUÂN THỦ ĐÚNG MÔ HÌNH SGK: đặt solidType="cone_frustum", baseShape="circle", chiều cao h=height>0, hai tâm O1=(cx,cy,0) và O2=(cx,cy,h) thẳng hàng theo trục z, bán kính đáy lớn R=bottomRadius và đáy nhỏ r=topRadius với R>r>0. Dùng m>=32 mẫu và cùng góc pha theta0; với theta_i=theta0+2*pi*i/m, tạo A_i=(cx+R*cos(theta_i), cy+R*sin(theta_i), 0) và B_i=(cx+r*cos(theta_i), cy+r*sin(theta_i), h). Tạo đúng hai vòng tròn đồng tâm, hai mặt đáy đa giác xấp xỉ và m mặt bên tứ giác [A_i,A_(i+1),B_(i+1),B_i], với chỉ số i+1 quay về 0. Không tạo đường chéo, không tạo lưới ngang/dọc phụ và không nối mọi điểm mẫu bằng các đường thẳng rời. Khai báo circles cho (O1,A_0) và (O2,B_0) để renderer vẽ hai elip mượt. Có thể khai báo một line [O1,O2] với relation="axis" để vẽ trục tâm nét đứt và hai line [O1,A_0], [O2,B_0] với relation="radius" để minh họa R và r; không hiển thị chấm của A_i/B_i.
@@ -5309,7 +5744,8 @@ CHẾ ĐỘ VẼ HÌNH PHẲNG 2D:
 - Trường dimension là "2D" và faces để mảng rỗng.
 - NẾU ĐỀ BÀI YÊU CẦU VẼ ĐỒ THỊ HÀM SỐ, BẮT BUỘC sử dụng hệ trục tọa độ Oxy có sẵn của chương trình. Không được tạo trục tọa độ riêng bằng lines, không được tạo điểm O/Ox/Oy để vẽ lại trục, không được vẽ mũi tên hoặc nhãn x,y bằng đối tượng hình học. Chỉ trả về các điểm/đoạn của đồ thị với tọa độ TOÁN HỌC: x là hoành độ, y là tung độ, ưu tiên trong khoảng -10 đến 10; chương trình sẽ tự quy đổi sang pixel theo hệ trục Oxy dựng sẵn.
 - THUẬT TOÁN ĐỒ THỊ THEO SÁCH GIÁO KHOA KẾT NỐI TRI THỨC: (1) xác định đúng công thức, tập xác định và dạng hàm; (2) chọn 5–9 giá trị x đơn giản, ưu tiên đối xứng quanh đỉnh/trục đối xứng hoặc quanh điểm đặc biệt; (3) tính y chính xác từ công thức, không đoán theo hình; (4) lập bảng giá trị Markdown trong solution với hai hàng x và y; (5) tạo đúng các điểm bảng bằng tọa độ toán học; (6) sắp xếp điểm theo x tăng dần và chỉ nối các điểm liên tiếp thành MỘT đường đồ thị, không nối chéo, không tạo nhiều đường thừa; (7) kiểm tra lại từng điểm bằng cách thay x vào công thức trước khi trả JSON. Với hàm bậc nhất, dùng một đường thẳng; với hàm bậc hai, chọn điểm đối xứng và thể hiện đúng đỉnh/trục đối xứng; với hàm phân thức, không nối qua tiệm cận; với hàm mũ/logarit, chỉ dùng miền xác định hợp lệ.
-- Khi vẽ một hàm số, chỉ được trả về một đường đồ thị của hàm đó. Nếu cần nhiều hàm, mỗi hàm phải được ghi rõ curveId và có bảng giá trị riêng; trong từng phần tử shapes phải ghi graph.expression, graph.family và các hệ số tương ứng cho chính hàm đó; tuyệt đối không trộn các điểm của nhiều hàm vào cùng một đường.
+- Khi đề có nhiều đồ thị, ĐẶC BIỆT KHI ĐỌC TỪ ẢNH: bắt buộc trích tất cả phương trình theo đúng thứ tự vào mảng graphExpressions (ví dụ ["y=x^2", "y=2x+3"] hoặc ["y=-\\frac{1}{2}x^2", "y=2x-3"]). Hệ số phân số âm là âm 1/2, không được làm mất dấu âm hay gán nhầm thành 1/2. Không chỉ trả hai điểm A,B hoặc một đoạn thẳng; cần cả hai phương trình để ứng dụng tự dựng đường liên tục.
+- Khi vẽ một hàm số, chỉ được trả về một đường đồ thị của hàm đó. Nếu cần nhiều hàm, mỗi hàm phải được ghi rõ curveId và có bảng giá trị riêng; trong từng phần tử shapes phải ghi graph.expression, graph.family và các hệ số tương ứng cho chính hàm đó; tuyệt đối không trộn các điểm của nhiều hàm vào cùng một đường. Nếu đề yêu cầu vẽ parabol và đường thẳng trên cùng mặt phẳng Oxy thì PHẢI trả về ít nhất 2 shapes riêng: một shape cho parabol, một shape cho đường thẳng.
 - RIÊNG VỚI y = ax² (a ≠ 0): bắt buộc ghi graph.family="quadratic_origin", graph.expression, graph.a và trả các điểm kiểm chứng của bảng giá trị; không dùng các đoạn thẳng nối thô để biểu diễn đường cong. Renderer sẽ tự sinh parabol liên tục qua công thức.
 - RIÊNG VỚI y = ax+b (a ≠ 0): bắt buộc ghi graph.family="linear", graph.expression và trả đúng 2 điểm có hoành độ khác nhau trong valueTable/points. Hai điểm này dùng để dựng bảng giá trị và xác định duy nhất một đường thẳng; không trả thêm các điểm mẫu dư thừa.
 - VỚI CÁC HÀM THPT, bắt buộc ghi graph.family một trong các giá trị: "quadratic", "rational", "cubic", "quartic_even", "sin", "cos", "tan", "cot", "exponential", "log"; ghi graph.expression và trả các hệ số graph.a, graph.b, graph.c, graph.d hoặc graph.base khi phù hợp. Renderer tự vẽ đường cong liên tục, không nối qua điểm gián đoạn/tiệm cận. Với phân thức phải thể hiện tiệm cận; với tan/cot phải ngắt tại các điểm không xác định; với log chỉ vẽ x>0; với mũ chỉ dùng cơ số dương khác 1.`;
@@ -5368,7 +5804,7 @@ YÊU CẦU BẮT BUỘC VỚI HỆ PHƯƠNG TRÌNH (2 ẨN, 3 ẨN, ...):
 - BẮT BUỘC thoát (escape) dấu gạch chéo ngược trong chuỗi JSON bằng 2 dấu gạch chéo (VD: viết \\\\widehat thay vì \\widehat).
 Trả về định dạng JSON thuần túy. Với một hình, có thể trả các trường ở cấp cao như trước. Với nhiều hình, BẮT BUỘC trả thêm mảng "shapes", mỗi phần tử có { "name": "Tên hình", "dimension": "2D hoặc 3D", "solidName": "Tên hình", "solidType": "", "points": [...], "lines": [...], "faces": [...], "circles": [...], "solution": "..." }, và vẫn có thể giữ các mảng cấp cao để tương thích.`;
 
-      const payload = { contents: [{ role: "user", parts: parts }], systemInstruction: { parts: [{ text: systemPrompt }] }, generationConfig: { responseMimeType: "application/json", responseSchema: { type: "OBJECT", properties: { dimension: { type: "STRING" }, solidName: { type: "STRING" }, solidType: { type: "STRING" }, baseShape: { type: "STRING" }, baseSides: { type: "INTEGER" }, height: { type: "NUMBER" }, bottomRadius: { type: "NUMBER" }, topRadius: { type: "NUMBER" }, points: { type: "ARRAY", items: { type: "OBJECT", properties: { id: { type: "STRING" }, x: { type: "NUMBER" }, y: { type: "NUMBER" }, z: { type: "NUMBER" }, label: { type: "STRING" }, labelAngle: { type: "NUMBER" } }, required: ["id", "x", "y", "label"] } }, lines: { type: "ARRAY", items: { type: "OBJECT", properties: { p1Id: { type: "STRING" }, p2Id: { type: "STRING" }, type: { type: "STRING" }, style: { type: "STRING" }, relation: { type: "STRING" } }, required: ["p1Id", "p2Id", "type"] } }, faces: { type: "ARRAY", items: { type: "OBJECT", properties: { name: { type: "STRING" }, pointIds: { type: "ARRAY", items: { type: "STRING" } }, color: { type: "STRING" }, opacity: { type: "NUMBER" } }, required: ["pointIds"] } }, circles: { type: "ARRAY", items: { type: "OBJECT", properties: { centerId: { type: "STRING" }, radiusPointId: { type: "STRING" } }, required: ["centerId", "radiusPointId"] } }, solution: { type: "STRING" }, graph: { type: "OBJECT", properties: { expression: { type: "STRING" }, family: { type: "STRING" }, domain: { type: "STRING" }, curveId: { type: "STRING" }, a: { type: "NUMBER" }, b: { type: "NUMBER" }, c: { type: "NUMBER" }, d: { type: "NUMBER" }, base: { type: "NUMBER" } } }, valueTable: { type: "ARRAY", items: { type: "OBJECT", properties: { x: { type: "NUMBER" }, y: { type: "NUMBER" } }, required: ["x", "y"] } } }, required: ["points", "lines", "circles", "solution"] } } };
+      const payload = { contents: [{ role: "user", parts: parts }], systemInstruction: { parts: [{ text: systemPrompt }] }, generationConfig: { responseMimeType: "application/json", responseSchema: { type: "OBJECT", properties: { dimension: { type: "STRING" }, solidName: { type: "STRING" }, solidType: { type: "STRING" }, baseShape: { type: "STRING" }, baseSides: { type: "INTEGER" }, height: { type: "NUMBER" }, bottomRadius: { type: "NUMBER" }, topRadius: { type: "NUMBER" }, points: { type: "ARRAY", items: { type: "OBJECT", properties: { id: { type: "STRING" }, x: { type: "NUMBER" }, y: { type: "NUMBER" }, z: { type: "NUMBER" }, label: { type: "STRING" }, labelAngle: { type: "NUMBER" } }, required: ["id", "x", "y", "label"] } }, lines: { type: "ARRAY", items: { type: "OBJECT", properties: { p1Id: { type: "STRING" }, p2Id: { type: "STRING" }, type: { type: "STRING" }, style: { type: "STRING" }, relation: { type: "STRING" } }, required: ["p1Id", "p2Id", "type"] } }, faces: { type: "ARRAY", items: { type: "OBJECT", properties: { name: { type: "STRING" }, pointIds: { type: "ARRAY", items: { type: "STRING" } }, color: { type: "STRING" }, opacity: { type: "NUMBER" } }, required: ["pointIds"] } }, circles: { type: "ARRAY", items: { type: "OBJECT", properties: { centerId: { type: "STRING" }, radiusPointId: { type: "STRING" } }, required: ["centerId", "radiusPointId"] } }, solution: { type: "STRING" }, graphExpressions: { type: "ARRAY", items: { type: "STRING" } }, graph: { type: "OBJECT", properties: { expression: { type: "STRING" }, family: { type: "STRING" }, domain: { type: "STRING" }, curveId: { type: "STRING" }, a: { type: "NUMBER" }, b: { type: "NUMBER" }, c: { type: "NUMBER" }, d: { type: "NUMBER" }, base: { type: "NUMBER" } } }, valueTable: { type: "ARRAY", items: { type: "OBJECT", properties: { x: { type: "NUMBER" }, y: { type: "NUMBER" } }, required: ["x", "y"] } } }, required: ["points", "lines", "circles", "solution"] } } };
       const response = await fetchWithFailoverAndBackoff(payload, customApiKey || apiKey, selectedModel);
 
       if (!response || !response.ok) {
@@ -5387,7 +5823,32 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
       if (rawTextResponse) {
         let safeTextResponse = rawTextResponse.replace(/^```(json)?\n?/i, '').replace(/\n?```$/i, '').trim();
         safeTextResponse = safeTextResponse.normalize('NFC');
-        let data; try { data = normalizeAIGeometryBundle(JSON.parse(safeTextResponse), `${aiInputText} ${textToSend}`, aiDrawMode); } catch (jsonError) { throw new Error("Lỗi định dạng JSON kết quả."); }
+        let decoded;
+        try{decoded=JSON.parse(safeTextResponse);}catch(jsonError){throw new Error('Lỗi định dạng JSON kết quả.');}
+        // For photo problems, the model may return only A/B points. Rebuild curves from
+        // the transcribed equations in graphExpressions / Markdown solution instead.
+        if(aiDrawMode!=='3d'){
+          const rawEq=[
+            aiInputText||'',
+            ...(Array.isArray(decoded.graphExpressions)?decoded.graphExpressions:[]),
+            ...((Array.isArray(decoded.shapes)?decoded.shapes:[]).flatMap(sh=>[sh.graph?.expression,sh.expression,sh.solution].filter(Boolean))),
+            decoded.graph?.expression||'',decoded.solution||''
+          ].join('\n');
+          if(isGraphDrawingRequest2D(rawEq)||(Array.isArray(decoded.graphExpressions)&&decoded.graphExpressions.length)){
+            const rebuilt=buildMultiFunctionGraph2D(rawEq);
+            if(rebuilt?.specs.length){
+              const suitable=rebuilt.specs.length>1 || extractFunctionExpressions2D(rawEq).length===1;
+              if(suitable){showActualFunctionGraph2D(rebuilt,decoded.solution||rebuilt.solution);return;}
+            }
+          }
+        }
+        let data;try{data=normalizeAIGeometryBundle(decoded,`${aiInputText} ${textToSend}`,aiDrawMode);}catch(jsonError){throw new Error('Không chuẩn hóa được dữ liệu AI.');}
+        // Không tin tuyệt đối tọa độ AI đối với chóp cụt tứ giác: xây lại hình hợp lệ,
+        // nhưng giữ lời giải AI nếu có. Không can thiệp yêu cầu nhiều hình khác nhau.
+        if (!data.isMultiShape && isQuadrilateralFrustumRequest(aiInputText, data)) {
+          const reconstructed=buildQuadrilateralFrustum3D(aiInputText || textToSend, data);
+          data={ ...data, ...reconstructed, solution: data.solution || reconstructed.solution, shapes:[] };
+        }
         
         if (!Array.isArray(data.points) || !Array.isArray(data.lines)) throw new Error("AI trả về dữ liệu hình học chưa đầy đủ.");
         const rawPointData = data.points.filter(p => p && p.id !== undefined && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)));
@@ -5424,12 +5885,22 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
 
           const graphRequestText = `${aiInputText || ''} ${data.title || ''} ${data.graphName || ''} ${data.function || ''} ${data.graph?.expression || ''} ${data.solidName || ''}`.toLowerCase();
           const graphColors = ['#b91c1c', '#1d4ed8', '#15803d', '#7c3aed', '#c2410c', '#0e7490'];
+          const cleanGraphExpression = (value) => String(value || '')
+            .replace(/[−–]/g, '-')
+            .replace(/[“”]/g, '"')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .replace(/[.,;:!?]+$/g, '')
+            .trim();
           // Nếu schema/AI cũ chưa ghi graph riêng trong từng shape, lấy các biểu thức
           // xuất hiện theo thứ tự trong prompt để gán đúng cho từng nhóm điểm.
-          const promptFunctionExpressions = [...graphRequestText.matchAll(/(?:y|f\s*\(\s*x\s*\))\s*=\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)?\s*\*?\s*x\s*(?:(?:\^\s*\d+|[²³⁴])(?:\s*[+-]\s*(?:\d+(?:\.\d*)?|\.\d+))?x?(?:\s*[+-]\s*(?:\d+(?:\.\d*)?|\.\d+))?|\s*[+-]\s*(?:\d+(?:\.\d*)?|\.\d+))?/g)].map(match => match[0]).filter((expression, index, all) => index === all.findIndex(other => String(other).toLowerCase().replace(/[−–]/g, '-').replace(/\s+/g, '') === String(expression).toLowerCase().replace(/[−–]/g, '-').replace(/\s+/g, '')));
+          const promptFunctionExpressions = [...graphRequestText.matchAll(/(?:y|f\s*\(\s*x\s*\))\s*=\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)?\s*\*?\s*x\s*(?:(?:\^\s*\d+|[²³⁴])(?:\s*[+-]\s*(?:\d+(?:\.\d*)?|\.\d+))?x?(?:\s*[+-]\s*(?:\d+(?:\.\d*)?|\.\d+))?|\s*[+-]\s*(?:\d+(?:\.\d*)?|\.\d+))?/g)]
+            .map(match => cleanGraphExpression(match[0]))
+            .filter(Boolean)
+            .filter((expression, index, all) => index === all.findIndex(other => cleanGraphExpression(other).toLowerCase().replace(/\s+/g, '') === cleanGraphExpression(expression).toLowerCase().replace(/\s+/g, '')));
           const hasPromptMultipleFunctions = promptFunctionExpressions.length > 1;
           const hasMultiGraphShapes = Boolean((data.isMultiShape && Array.isArray(data.shapes) && data.shapes.length > 1) || hasPromptMultipleFunctions);
-          const compact = value => String(value || '').toLowerCase().replace(/[−–]/g, '-').replace(/\s+/g, '');
+          const compact = value => cleanGraphExpression(value).toLowerCase().replace(/\s+/g, '');
           const num = '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)';
           const coeff = (s, fallback = 1) => {
             if (s === undefined || s === '' || s === '+') return fallback;
@@ -5494,14 +5965,27 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
               index: Number(index), shape: Array.isArray(data.shapes) ? (data.shapes[Number(index)] || {}) : {}, points
             }));
             // Một số phiên bản Gemini trả shapes rỗng hoặc gom toàn bộ điểm ở cấp cao.
-            // Khi prompt đã có nhiều công thức, tạo group độc lập cho từng công thức;
-            // không cho phép các điểm hỗn hợp tiếp tục bị nối thành một đường duy nhất.
-            if (hasPromptMultipleFunctions && grouped.length <= 1) {
-              return promptFunctionExpressions.map((expression, index) => ({
-                index,
-                shape: { name: expression, expression, graph: { expression } },
-                points: []
-              }));
+            // Khi prompt đã có nhiều công thức, cưỡng bức đồng bộ theo số công thức trong prompt,
+            // để mỗi hàm luôn có đúng một group độc lập trên cùng hệ trục Oxy.
+            if (hasPromptMultipleFunctions) {
+              return promptFunctionExpressions.map((expression, index) => {
+                const existing = grouped.find(group => Number(group.index) === index) || null;
+                const existingShape = existing?.shape && typeof existing.shape === 'object' ? existing.shape : {};
+                const existingGraph = existingShape?.graph && typeof existingShape.graph === 'object' ? existingShape.graph : {};
+                return {
+                  index,
+                  shape: {
+                    ...existingShape,
+                    name: existingShape.name || expression,
+                    expression: cleanGraphExpression(existingShape.expression || expression),
+                    graph: {
+                      ...existingGraph,
+                      expression: cleanGraphExpression(existingGraph.expression || existingShape.expression || expression)
+                    }
+                  },
+                  points: existing?.points || []
+                };
+              });
             }
             return grouped;
           };
@@ -5511,11 +5995,11 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
           graphGroups.forEach(({ index: shapeIndex, shape, points }) => {
             const shapeGraph = shape?.graph && typeof shape.graph === 'object' ? shape.graph : {};
             const fallbackExpression = !shapeGraph.expression && hasMultiGraphShapes ? (promptFunctionExpressions[shapeIndex] || '') : '';
-            const graphMeta = fallbackExpression ? { ...shapeGraph, expression: fallbackExpression } : shapeGraph;
-            const expressionForGeneratedPoints = String(graphMeta.expression || shape?.expression || shape?.name || '').trim();
+            const graphMeta = fallbackExpression ? { ...shapeGraph, expression: cleanGraphExpression(fallbackExpression) } : { ...shapeGraph, expression: cleanGraphExpression(shapeGraph.expression || '') };
+            const expressionForGeneratedPoints = cleanGraphExpression(graphMeta.expression || shape?.expression || shape?.name || '');
             // Với nhiều shape, chỉ dùng metadata của chính shape; nếu đưa toàn bộ prompt
             // vào đây thì công thức y=0.5x² sẽ làm shape y=2x+3 bị nhận nhầm là parabol.
-            const shapeLocalText = `${shape?.name || ''} ${shape?.title || ''} ${shape?.graphName || ''} ${shape?.function || ''} ${shape?.expression || ''} ${graphMeta.expression || ''}`.toLowerCase();
+            const shapeLocalText = `${shape?.name || ''} ${shape?.title || ''} ${shape?.graphName || ''} ${shape?.function || ''} ${shape?.expression || ''} ${expressionForGeneratedPoints}`.toLowerCase();
             const shapeText = (hasMultiGraphShapes ? shapeLocalText : `${graphRequestText} ${shapeLocalText}`).trim();
             const family = String(graphMeta.family || '').toLowerCase();
             const hasPolynomialTerm = /(?:x\s*\^\s*[234]|x[²³⁴])/.test(shapeText);
@@ -5626,7 +6110,8 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
         }
         if (resultIs3D && newPoints.length > 0) {
           // Giữ hệ tọa độ toán học; renderer 3D tự chiếu và không dời gốc O.
-          if (!data.isMultiShape) newPoints = enforceTextbookSolidGeometry(newPoints, data.solidName || aiInputText);
+          if (!data.isMultiShape && !isQuadrilateralFrustumRequest(aiInputText, data))
+            newPoints = enforceTextbookSolidGeometry(newPoints, data.solidName || aiInputText);
           const minZByShape = new Map();
           newPoints.forEach(point => {
             const key = Number.isInteger(point.shapeIndex) ? point.shapeIndex : 0;
@@ -5706,7 +6191,7 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
           setReset3DViewToken(token => token + 1);
         }
         setState(prev => {
-          const nextState = { ...prev, points: newPoints, userPoints: [], userLines: newLines, circles: newCircles, userCircles: [], freehands: [], texts: [], angles: [], userPolygons: [], userImages: [], faces: newFaces, solidName: data.solidName || (resultIs3D ? 'Mô hình hình học không gian' : ''), solidType: normalizedSolidType, isAIGenerated: true, isMultiShape: Boolean(data.isMultiShape), is3DGenerated: resultIs3D, hiddenElements: [] };
+          const nextState = { ...prev, points: newPoints, userPoints: [], userLines: newLines, circles: newCircles, userCircles: [], freehands: [], texts: [], angles: [], userPolygons: [], userImages: [], faces: newFaces, solidName: data.solidName || (resultIs3D ? 'Mô hình hình học không gian' : ''), solidType: normalizedSolidType, isAIGenerated: true, functionGraphs: [], isMultiShape: Boolean(data.isMultiShape), is3DGenerated: resultIs3D, hiddenElements: [] };
           if (resultIs3D) {
             geometry3DStateRef.current = nextState;
             setGeometry3DState(nextState);
@@ -6791,7 +7276,7 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
     window.addEventListener('paste', handleCanvasPaste);
     return () => window.removeEventListener('paste', handleCanvasPaste);
   }, [geometryViewMode, isAIProcessing, state]);
-  const handleReset = () => { const keep3D = geometryViewMode === '3d'; setState(prev => { const reseted = { ...prev, points: [], userPoints: [], userLines: [], circles: [], userCircles: [], freehands: [], texts: [], angles: [], userPolygons: [], userImages: [], faces: [], traces: [], solidName: '', userPointCounter: 1, isAIGenerated: false, is3DGenerated: keep3D, hiddenElements: [] }; const finalState = recalculateGeometry(reseted); pushStateToHistory(finalState); return finalState; }); setActivePoint1(null); setActivePoint2(null); setActiveLine1(null); setSelectedIds([]); setSelectedPointIds([]); const viewRect = containerRef.current?.getBoundingClientRect?.(); const centered2DOffset = { x: Math.max(0, (viewRect?.width || 800) / 2), y: Math.max(0, (viewRect?.height || 600) / 2) }; setViewOffset(keep3D ? { x: 0, y: 0 } : centered2DOffset); setViewScale(1); if (keep3D) setReset3DViewToken(v => v + 1); else setGeometryViewMode('2d'); setAiSolution(''); setMindmapData(null); setDocxFileBlob(null); setDocRawText(''); setSolutionViewMode('markdown'); setIsSidebarOpen(true); };
+  const handleReset = () => { const keep3D = geometryViewMode === '3d'; setState(prev => { const reseted = { ...prev, points: [], userPoints: [], userLines: [], circles: [], userCircles: [], freehands: [], texts: [], angles: [], userPolygons: [], userImages: [], faces: [], traces: [], solidName: '', functionGraphs: [], userPointCounter: 1, isAIGenerated: false, is3DGenerated: keep3D, hiddenElements: [] }; const finalState = recalculateGeometry(reseted); pushStateToHistory(finalState); return finalState; }); setActivePoint1(null); setActivePoint2(null); setActiveLine1(null); setSelectedIds([]); setSelectedPointIds([]); const viewRect = containerRef.current?.getBoundingClientRect?.(); const centered2DOffset = { x: Math.max(0, (viewRect?.width || 800) / 2), y: Math.max(0, (viewRect?.height || 600) / 2) }; setViewOffset(keep3D ? { x: 0, y: 0 } : centered2DOffset); setViewScale(1); if (keep3D) setReset3DViewToken(v => v + 1); else setGeometryViewMode('2d'); setAiSolution(''); setMindmapData(null); setDocxFileBlob(null); setDocRawText(''); setSolutionViewMode('markdown'); setIsSidebarOpen(true); };
   const handleClearUserSketch = () => { const nextState = { ...state, userPoints: [], userLines: state.isAIGenerated ? state.userLines : [], circles: state.isAIGenerated ? state.circles : [], userCircles: [], freehands: [], texts: [], angles: [], userPolygons: [], userImages: [], traces: [], userPointCounter: 1, hiddenElements: [] }; const finalState = recalculateGeometry(nextState); setState(finalState); pushStateToHistory(finalState); setActivePoint1(null); setActivePoint2(null); setActiveLine1(null); };
 
   useEffect(() => { setState(prev => recalculateGeometry(prev)); }, []);
@@ -6960,6 +7445,10 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
       ctx.font = `bold ${14 / viewScale}px system-ui`; ctx.textAlign = 'right'; ctx.textBaseline = 'top'; ctx.fillText('O', axisX - 8 / viewScale, axisY + 7 / viewScale);
       ctx.restore();
     }
+
+    // Tự vẽ đường liên tục từ phương trình; không dựa vào điểm A/B AI tạo.
+    if(Array.isArray(state.functionGraphs)&&state.functionGraphs.length)
+      paintFunctionGraphs2D(ctx,state.functionGraphs,containerRef.current?.getBoundingClientRect?.(),viewOffset,viewScale);
 
     // Thu thập các điểm có thuộc tính đường dóng. Việc vẽ được thực hiện
     // ở cuối lớp hình học để đường đỏ không bị mặt/đường khác che mất.
@@ -7298,6 +7787,7 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
     };
 
     for (const ul of state.userLines) { 
+      if (state.functionGraphs?.length && ul.relation === 'function_graph') continue;
       if (!isVisible(ul.id)) continue; 
       const p1 = getPt(ul.p1Id); const p2 = getPt(ul.p2Id); 
       if (p1 && p2) { 
@@ -9975,6 +10465,12 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
           <button onClick={toggleFullScreen} className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"> <svg fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="M3.75 3.75v4.5m0-4.5h4.5m-4.5 0L9 9M3.75 20.25v-4.5m0 4.5h4.5m-4.5 0L9 15M20.25 3.75h-4.5m4.5 0v4.5m0-4.5L15 9m5.25 11.25h-4.5m4.5 0v-4.5m0 4.5L15 15" /></svg> </button>
           <button onClick={() => setShowGrid(!showGrid)} className={`px-2 py-1.5 rounded text-xs transition-all ${showGrid ? 'bg-slate-800 text-sky-400' : 'bg-slate-900 text-slate-500'}`}>Lưới</button>
           {geometryViewMode === '2d' && <button onClick={() => { const next = !showCoordinateGrid2D; setShowCoordinateGrid2D(next); localStorage.setItem('shape_lab_oxy_grid_2d', String(next)); }} title="Bật/tắt lưới hệ trục tọa độ Oxy để vẽ đồ thị hàm số" className={`px-2 py-1.5 rounded text-xs transition-all ${showCoordinateGrid2D ? 'bg-sky-700 text-white' : 'bg-slate-900 text-slate-500'}`}>Oxy 2D</button>}
+          {geometryViewMode === '2d' && <button type="button" onClick={() => {
+            const candidate = [aiInputText, aiSolution].filter(Boolean).join('\n');
+            const rebuilt = buildMultiFunctionGraph2D(candidate);
+            if (rebuilt?.specs.length) showActualFunctionGraph2D(rebuilt, aiSolution || rebuilt.solution);
+            else { setToastMessage('Không tìm thấy phương trình y = ... trong đề hoặc lời giải. Hãy nhập công thức trước khi vẽ lại.'); setTimeout(()=>setToastMessage(''),3800); }
+          }} title="Vẽ lại các đồ thị bằng phương trình, không dùng các điểm A/B do AI đoán" className="px-2 py-1.5 rounded text-xs font-bold bg-indigo-100 text-indigo-800 border border-indigo-300">↻ Vẽ lại đồ thị</button>}
           {geometryViewMode === '2d' && <button type="button" onClick={() => setImageBelowGrid2D(v => !v)} aria-pressed={imageBelowGrid2D} title="Đặt ảnh tham khảo phía dưới lưới, các đường và điểm vẽ; tắt để đưa ảnh lên trên như trước" className={`px-2 py-1.5 rounded text-xs font-bold transition-all ${imageBelowGrid2D ? 'bg-indigo-600 text-white' : 'bg-white border border-indigo-300 text-indigo-700'}`}>Ảnh dưới lưới: {imageBelowGrid2D ? 'BẬT' : 'TẮT'}</button>}
           {geometryViewMode === '2d' && <button type="button" onClick={() => {
             const next = !imageEditMode2DRef.current;
@@ -10278,13 +10774,27 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
                 <div className="rounded-xl border border-violet-500/40 bg-violet-500/10 p-3">
                   <div className="text-[11px] font-bold text-violet-300 mb-2">Gợi ý nhanh cho giáo viên:</div>
                   <div className="flex flex-wrap gap-1.5">
-                    {["Vẽ hình cầu tâm O bán kính 2", "Vẽ hình trụ tròn xoay bán kính 2, chiều cao 4", "Vẽ hình nón tròn xoay bán kính đáy 2, chiều cao 4", "Dựng hình lập phương ABCD.A'B'C'D'", "Dựng hình chóp S.ABCD có đáy là hình vuông", "Dựng lăng trụ tam giác ABC.A'B'C'", "Dựng tứ diện đều S.ABC"].map(example => (
+                    {[
+                      "Vẽ hình cầu tâm O bán kính 2",
+                      "Vẽ hình trụ tròn xoay bán kính 2, chiều cao 4",
+                      "Vẽ hình nón tròn xoay bán kính đáy 2, chiều cao 4",
+                      "Dựng hình lập phương ABCD.A'B'C'D'",
+                      "Dựng hình chóp S.ABCD có đáy là hình vuông",
+                      "Dựng lăng trụ tam giác ABC.A'B'C'",
+                      "Dựng tứ diện đều S.ABC",
+                      "Dựng hình chóp cụt tứ giác đều có cạnh đáy lớn 3cm, cạnh đáy nhỏ 2cm, chiều cao 4cm",
+                      "Dựng hình chóp cụt tam giác đều có cạnh đáy lớn 4cm, cạnh đáy nhỏ 2cm, chiều cao 5cm",
+                      "Dựng hình chóp cụt ABCD.A'B'C'D' với đáy lớn cạnh 5cm, đáy nhỏ cạnh 3cm, chiều cao 6cm"
+                    ].map(example => (
                       <button key={example} onClick={() => setAiInputText(example)} className="px-2 py-1 rounded-md bg-slate-800 hover:bg-violet-700 text-[10px] text-slate-200 transition-colors">{example}</button>
                     ))}
                   </div>
+                <div className="mt-2 text-[10px] leading-5 text-violet-200/90">
+                  Mẫu lệnh chóp cụt: <span className="font-semibold">"Dựng hình chóp cụt tứ giác đều có cạnh đáy lớn 3cm, cạnh đáy nhỏ 2cm, chiều cao 4cm"</span>, hoặc <span className="font-semibold">"Dựng hình chóp cụt ABCD.A'B'C'D' với đáy lớn cạnh 5cm, đáy nhỏ cạnh 3cm, chiều cao 6cm"</span>.
                 </div>
+              </div>
               )}
-              <textarea className="vg-ai-textarea w-full bg-slate-950 border border-slate-700 rounded p-3 text-slate-200 resize-none h-28 outline-none focus:border-indigo-500" placeholder={aiSubject === 'algebra' ? 'Nhập phương trình, hệ phương trình hoặc bài toán Đại số...' : (aiDrawMode === '3d' ? 'Nhập đề hình học không gian hoặc chọn gợi ý phía trên...' : 'Gõ đề hình học hoặc chụp ảnh bài tập...')} value={aiInputText} onChange={(e) => setAiInputText(e.target.value)} onPaste={handleAIPaste} />
+              <textarea className="vg-ai-textarea w-full bg-slate-950 border border-slate-700 rounded p-3 text-slate-200 resize-none h-28 outline-none focus:border-indigo-500" placeholder={aiSubject === 'algebra' ? 'Nhập phương trình, hệ phương trình hoặc bài toán Đại số...' : (aiDrawMode === '3d' ? 'Nhập đề hình học không gian, ví dụ: Dựng hình chóp cụt tứ giác đều có cạnh đáy lớn 3cm, cạnh đáy nhỏ 2cm, chiều cao 4cm...' : 'Gõ đề hình học hoặc chụp ảnh bài tập...')} value={aiInputText} onChange={(e) => setAiInputText(e.target.value)} onPaste={handleAIPaste} />
               
               <div className={`vg-ai-upload-zone relative flex flex-col items-center justify-center w-full h-24 border-2 border-slate-700 border-dashed rounded-lg transition-colors group ${aiSelectedFile || aiProgramImage || isCameraOpen ? 'bg-slate-800/50' : 'hover:bg-slate-800'}`}>
                   {!aiSelectedFile && !aiProgramImage && !isCameraOpen ? (
