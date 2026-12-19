@@ -711,7 +711,7 @@ const findLineAttachment2D = (sourceState, world, viewScale = 1, excludedPointId
     const rawT = ((world.x - a.x) * dx + (world.y - a.y) * dy) / len2;
     if (line.type === 'segment') {
       // Không tách tại đầu mút để tránh tạo đoạn dài bằng 0.
-      const edgeMargin = Math.min(0.2, Math.max(0.003, 4 / Math.sqrt(len2)));
+      const edgeMargin = Math.min(0.2, Math.max(0.001, 3 / (Math.sqrt(len2) * Math.max(0.15, Number(viewScale) || 1))));
       if (rawT <= edgeMargin || rawT >= 1 - edgeMargin) continue;
     }
     const t = pointOnLineDomain(rawT, line.type);
@@ -1978,29 +1978,35 @@ const Geometry3DViewer = ({
       };
     }
     // Chỉ xét tọa độ thật trong không gian để tránh tách nhầm cạnh giao nhau trên màn hình.
-    const tolerance = Math.max(0.045, (sceneRef.current?.range || 1) * 0.012);
+    const hidden = new Set(working.hiddenElements || []);
+    const suppressed = new Set(working.suppressedAutoEdgeKeys || []);
+    let modified = working !== sourceState;
     const splitList = (list) => {
       const result = [];
       (list || []).forEach(line => {
         if ((targetLineId && line.id !== targetLineId) ||
-            !['segment', 'line'].includes(line.type) ||
+            (line.type !== 'segment' && !(targetLineId && line.type === 'line')) ||
+            hidden.has(line.id) || line.constructionOnly || line.dimensionAnnotation || line.annotationOnly ||
             line.p1Id === newPoint.id || line.p2Id === newPoint.id) { result.push(line); return; }
         const a = allPoints.get(line.p1Id), b = allPoints.get(line.p2Id); if (!a || !b) { result.push(line); return; }
         const d = v3.sub(b, a); const len2 = v3.dot(d, d); if (len2 < 1e-10) { result.push(line); return; }
         const t = v3.dot(v3.sub(newPoint, a), d) / len2;
         const projection = v3.add(a, v3.mul(d, t));
-        if (v3.dist(projection, newPoint) > tolerance) { result.push(line); return; }
+        if (v3.dist(projection, newPoint) > Math.max(1e-6, Math.sqrt(len2) * 1e-7)) { result.push(line); return; }
         // Đường thẳng vô hạn: hai nửa vẫn cùng một đường toán học để không phá tham chiếu.
-        if (line.type === 'line') { result.push({ ...line, splitPointId: newPoint.id }); return; }
+        if (line.type === 'line') { result.push({ ...line, splitPointId: newPoint.id }); modified = true; return; }
         if (t <= 0.01 || t >= 0.99) { result.push(line); return; }
+        modified = true;
+        suppressed.add([line.p1Id, line.p2Id].sort().join('|'));
         result.push(
-          { ...line, id: `${line.id}_to_${newPoint.id}`, p1Id: line.p1Id, p2Id: newPoint.id, splitSourceId: line.id },
-          { ...line, id: `${line.id}_from_${newPoint.id}`, p1Id: newPoint.id, p2Id: line.p2Id, splitSourceId: line.id }
+          { ...line, id: `${line.id}_to_${newPoint.id}`, p1Id: line.p1Id, p2Id: newPoint.id, splitSourceId: line.id, equalityMark: undefined, label: '' },
+          { ...line, id: `${line.id}_from_${newPoint.id}`, p1Id: newPoint.id, p2Id: line.p2Id, splitSourceId: line.id, equalityMark: undefined, label: '' }
         );
       });
       return result;
     };
-    return { ...working, userLines: splitList(working.userLines) };
+    const userLines = splitList(working.userLines);
+    return modified ? { ...working, userLines, suppressedAutoEdgeKeys: [...suppressed] } : sourceState;
   };
 
   const previewToolIds3D = ['point', 'point_on_line', 'attach_point', 'segment', 'line', 'ray', 'vector', 'circle', 'polygon', 'angle', 'bisector', 'perp', 'parallel', 'tangent', 'force_tangent', 'intersection', 'distance', 'curve', 'freehand', 'text'];
@@ -3398,7 +3404,20 @@ const Geometry3DViewer = ({
     if (activeTool === 'point') {
       const ensured = ensurePointAt(stateRef.current || state, screen, true);
       if (!ensured) return;
-      if (!ensured.created) { notify('Vị trí này đã có điểm.'); return; }
+      if (!ensured.created) {
+        const live = stateRef.current || state;
+        const existing = ensured.point;
+        const hit = findDropTargetLine3D(screen, existing.id, live);
+        const lineHit = hit?.line?.type === 'segment' && v3.dist(nearestPointOnLineHit(hit, screen), existing) <= 1e-6 ? hit : null;
+        let divided = lineHit ? split3DSegmentsAtPoint(live, existing, lineHit.line.id, lineHit.line) : split3DSegmentsAtPoint(live, existing);
+        if (divided !== live && lineHit && existing.type !== 'dependent' && !existing.formulaType && !existing.constraint3D) {
+          const line = lineHit.line;
+          divided = replacePoint(divided, existing.id, point => ({ ...point, constraint3D: { type: 'point_on_line', p1Id: line.p1Id, p2Id: line.p2Id, t: lineHit.t, domain: 'segment' } }));
+        }
+        if (divided !== live) commitState(divided, 'Đã tách đoạn 3D tại điểm có sẵn.');
+        else notify('Vị trí này đã có điểm.');
+        return;
+      }
       commitState(ensured.nextState, ensured.snappedLine
         ? `Đã tạo điểm ${ensured.point.label} thuộc đường 3D và chia đoạn thành hai phần.`
         : `Đã thêm điểm ${ensured.point.label} trên mặt phẳng ${drawingPlane.toUpperCase()}.`);
@@ -3437,7 +3456,7 @@ const Geometry3DViewer = ({
       }
       if (workStep[0].id === ensured.point.id) return; let next = ensured.nextState; const first = new Map([...(next.points || []), ...(next.userPoints || [])].map(p => [p.id, p])).get(workStep[0].id); const second = ensured.point; if (!first) { setWorkStep([]); notify('Không tìm thấy điểm thứ nhất; vui lòng chọn lại hai điểm.'); return; }
       if (activeTool === 'circle') next = { ...next, userCircles: [...(next.userCircles || []), { id: makeId('user_c3d'), centerId: first.id, radiusPointId: second.id, plane: drawingPlane, color: currentColor, width: lineWidth, lineStyle: currentLineStyle }] };
-      else if (activeTool === 'midpoint') { const mid = { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2, z: ((first.z || 0) + (second.z || 0)) / 2 }; const addedMid = addPoint(next, mid); addedMid.point.constraint3D = { type: 'midpoint', p1Id: first.id, p2Id: second.id }; next = addedMid.nextState; }
+      else if (activeTool === 'midpoint') { const mid = { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2, z: ((first.z || 0) + (second.z || 0)) / 2 }; const addedMid = addPoint(next, mid); addedMid.point.constraint3D = { type: 'midpoint', p1Id: first.id, p2Id: second.id }; next = split3DSegmentsAtPoint(addedMid.nextState, addedMid.point); }
       else next = createLineThrough(next, first.id, second.id, activeTool);
       commitState(next, ensured.snappedLine ? 'Đã nối đoạn trong 3D và tách đoạn bị chạm thành hai phần.' : (activeTool === 'circle' ? 'Đã vẽ đường tròn trong không gian.' : activeTool === 'midpoint' ? 'Đã tạo trung điểm 3D.' : 'Đã tạo đối tượng đường trong không gian.')); setWorkStep([]); segmentDrag3DRef.current = null; return;
     }
@@ -8289,10 +8308,14 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
       if (currentActiveTool === 'toggle_visibility') return true;
       return !isHiddenLocal(id);
     };
-    const threshold = 12 / currentViewScale; 
-    for (const p of currentState.points) if (p.renderPoint !== false && isVisibleLocal(p.id) && dist(pos, p) < threshold) return p;
-    for (const p of currentState.userPoints) if (p.renderPoint !== false && isVisibleLocal(p.id) && dist(pos, p) < threshold) return p;
-    return null; 
+    const threshold = (currentActiveTool === 'point' || currentActiveTool === 'point_on_line' ? 6 : 12) / currentViewScale;
+    let nearest = null, bestDistance = threshold;
+    for (const p of [...(currentState.points || []), ...(currentState.userPoints || [])]) {
+      if (p.renderPoint === false || !isVisibleLocal(p.id)) continue;
+      const distance = dist(pos, p);
+      if (distance < bestDistance) { bestDistance = distance; nearest = p; }
+    }
+    return nearest;
   };
   // Kiểm tra xem chuột có đang ở trên nhãn số đo góc / độ dài không
   const getHoveredMeasureLabel = (pos) => {
@@ -8522,17 +8545,20 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
     pointMap.set(newPoint.id, newPoint);
     const nextLines = [];
     let modified = false;
-    const tolerance = Math.max(0.6, 4 / Math.max(0.2, viewScaleRef.current || 1));
+    const hidden = new Set(sourceState.hiddenElements || []);
     for (const line of sourceState.userLines || []) {
       if (targetLineId && line.id !== targetLineId) { nextLines.push(line); continue; }
-      if (!['segment', 'line'].includes(line.type) || line.p1Id === newPoint.id || line.p2Id === newPoint.id) { nextLines.push(line); continue; }
+      if (hidden.has(line.id) || line.constructionOnly || line.dimensionAnnotation || line.annotationOnly ||
+          (line.type !== 'segment' && !(targetLineId && line.type === 'line')) ||
+          line.p1Id === newPoint.id || line.p2Id === newPoint.id) { nextLines.push(line); continue; }
       const a = pointMap.get(line.p1Id), b = pointMap.get(line.p2Id);
       if (!a || !b) { nextLines.push(line); continue; }
       const dx = b.x-a.x, dy = b.y-a.y, len2 = dx*dx + dy*dy;
       if (len2 < 1e-8) { nextLines.push(line); continue; }
       const t = ((newPoint.x-a.x)*dx + (newPoint.y-a.y)*dy) / len2;
       const offLine = Math.hypot(newPoint.x-a.x-t*dx, newPoint.y-a.y-t*dy);
-      if (offLine > tolerance) { nextLines.push(line); continue; }
+      // Chỉ tách khi điểm thực sự nằm trên đoạn, không tách đối tượng gần đó.
+      if (offLine > Math.max(1e-6, Math.sqrt(len2) * 1e-7)) { nextLines.push(line); continue; }
       if (line.type === 'line') {
         nextLines.push({ ...line, splitPointId: newPoint.id });
         modified = true;
@@ -8541,12 +8567,27 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
       if (t <= 0.001 || t >= 0.999) { nextLines.push(line); continue; }
       // Không xóa C hoặc những ràng buộc hiện có: hai đoạn mới chia sẻ cùng ID của C.
       nextLines.push(
-        { ...line, id: `${line.id}_to_${newPoint.id}`, p2Id: newPoint.id, splitSourceId: line.id },
-        { ...line, id: `${line.id}_from_${newPoint.id}`, p1Id: newPoint.id, splitSourceId: line.id }
+        { ...line, id: `${line.id}_to_${newPoint.id}`, p2Id: newPoint.id, splitSourceId: line.id, equalityMark: undefined, label: '' },
+        { ...line, id: `${line.id}_from_${newPoint.id}`, p1Id: newPoint.id, splitSourceId: line.id, equalityMark: undefined, label: '' }
       );
       modified = true;
     }
     return modified ? { ...sourceState, userLines: nextLines } : sourceState;
+  };
+
+  // Khi chấm vào một điểm có sẵn nằm trong đoạn, chia đoạn mà không nhân đôi điểm.
+  // Nếu điểm tự do, giữ nó trên đoạn gốc bằng ràng buộc với hai đầu mút.
+  const splitAtExistingPoint2D = (sourceState, point) => {
+    let next = splitSegmentsByPoint(sourceState, point);
+    if (next === sourceState || point.type === 'dependent' || point.formulaType) return next;
+    const hit = findLineAttachment2D(sourceState, point, viewScaleRef.current, point.id);
+    if (!hit || hit.line.type !== 'segment' || hit.distance > 1e-6) return next;
+    const bound = bindPointToLine2D(point, hit);
+    return {
+      ...next,
+      points: (next.points || []).map(p => p.id === point.id ? bound : p),
+      userPoints: (next.userPoints || []).map(p => p.id === point.id ? bound : p)
+    };
   };
 
   // Hoàn tất CD khi thả chuột: cùng một phép dựng cho việc tạo D mới,
@@ -9373,6 +9414,16 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
     }
 
     if (currentActiveTool === 'point_on_line') {
+      const existing = getSnappedPoint(rawPointerPosition2D);
+      if (existing) {
+        const divided = splitAtExistingPoint2D(currentState, existing);
+        if (divided !== currentState) {
+          const finalState = recalculateGeometry(divided);
+          stateRef.current = finalState; setState(finalState); pushStateToHistory(finalState);
+          setToastMessage('Đã tách đoạn tại điểm có sẵn.'); setTimeout(() => setToastMessage(''), 1800);
+        }
+        return;
+      }
       const hit = findLineAttachment2D(currentState, rawPointerPosition2D, currentViewScale);
       if (hit) {
         const lbl = getNextUserPointLabel(currentState);
@@ -9399,29 +9450,24 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
     // không thêm z, không gắn is3DGenerated và không dùng constraint3D.
     if (currentActiveTool === 'polygon') {
       const polygonIds = activePolygonPointsRef.current || [];
-      const snapped = getSnappedPoint(currentPos);
+      const snapped = getSnappedPoint(rawPointerPosition2D);
       const pointMap = new Map([...(currentState.points || []), ...(currentState.userPoints || [])].map(point => [point.id, point]));
       let point = snapped ? pointMap.get(snapped.id) : null;
       let nextState = currentState;
 
       if (!point) {
         const label = getNextUserPointLabel(currentState);
-        point = {
-          id: `polygon2d_point_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
-          x: Number(currentPos.x),
-          y: Number(currentPos.y),
-          label,
-          type: 'free',
-          dimension: '2d',
-          color: '#2563eb',
-          labelAngle: -45
-        };
+        point = { ...createNewPoint(currentPos, label, getPtLocal), dimension: '2d' };
         nextState = {
           ...currentState,
           userPoints: [...(currentState.userPoints || []), point],
           userPointCounter: Number(currentState.userPointCounter || 1) + 1,
           is3DGenerated: false
         };
+        if (point.formulaType === 'point_on_line') nextState = splitSegmentsByPoint(nextState, point, point.attachedLineId);
+        else nextState = splitSegmentsByPoint(nextState, point);
+      } else {
+        nextState = splitAtExistingPoint2D(nextState, point);
       }
 
       if (polygonIds.length >= 3 && point.id === polygonIds[0]) {
@@ -9474,19 +9520,26 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
       return;
     }
 
-    if (currentActiveTool === 'point') { 
-      const snap = getSnappedPoint(currentPos); 
-      if (!snap) { 
-        const lbl = getNextUserPointLabel(currentState); 
+    if (currentActiveTool === 'point') {
+      // Ưu tiên tọa độ chuột thật, không để hút lưới bắt nhầm đầu mút.
+      const snap = getSnappedPoint(rawPointerPosition2D);
+      let nextState = currentState;
+      if (snap) {
+        nextState = splitAtExistingPoint2D(currentState, snap);
+        if (nextState === currentState) return;
+      } else {
+        const lbl = getNextUserPointLabel(currentState);
         const pt = createNewPoint(currentPos, lbl, getPtLocal);
-        let nextState = { ...currentState, userPoints: [...currentState.userPoints, pt], userPointCounter: currentState.userPointCounter + 1 };
-        // Tách đoạn thẳng nếu điểm mới nằm trên một đoạn thẳng
+        nextState = { ...currentState, userPoints: [...currentState.userPoints, pt], userPointCounter: currentState.userPointCounter + 1 };
         if (pt.formulaType === 'point_on_line') nextState = splitSegmentsByPoint(nextState, pt, pt.attachedLineId);
-        nextState = recalculateGeometry(nextState);
-        stateRef.current = nextState; setState(nextState);
-        pushStateToHistory(nextState); 
-      } 
-      return; 
+        else nextState = splitSegmentsByPoint(nextState, pt);
+      }
+      if (nextState.userLines.length > currentState.userLines.length) {
+        setToastMessage('Đã tách đoạn thẳng thành hai đoạn độc lập.'); setTimeout(() => setToastMessage(''), 1800);
+      }
+      nextState = recalculateGeometry(nextState);
+      stateRef.current = nextState; setState(nextState); pushStateToHistory(nextState);
+      return;
     }
 
     if (['segment', 'line', 'ray', 'vector', 'circle', 'midpoint'].includes(currentActiveTool)) {
@@ -9514,7 +9567,12 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
         if (currentActiveTool === 'circle') { const newCircle = { id: `user_c_${Date.now()}`, centerId: activePoint1Now.id, radiusPointId: pt1.id, color: currentColor, width: lineWidth, lineStyle: currentLineStyle }; nextState.userCircles = [...(currentState.userCircles || []), newCircle]; }
         else if (currentActiveTool === 'midpoint') { const midId = `user_p_${Date.now()}_m`; const lbl = getNextUserPointLabel({ points: currentState.points, userPoints: nextPoints }); const midPt = { id: midId, x: 0, y: 0, label: lbl, type: 'dependent', formulaType: 'midpoint', formulaArgs: [activePoint1Now.id, pt1.id], labelAngle: -45, color: currentColor }; nextState.userPoints.push(midPt); nextState.userPointCounter++; }
         else { const newLine = { id: `user_l_${Date.now()}`, type: currentActiveTool, p1Id: activePoint1Now.id, p2Id: pt1.id, color: currentColor, width: lineWidth, lineStyle: currentLineStyle }; nextState.userLines = [...(nextState.userLines || []), newLine]; }
-        const finalState = recalculateGeometry(nextState); stateRef.current = finalState; setState(finalState); pushStateToHistory(finalState); activePoint1Ref.current = null; setActivePoint1(null); segmentDrawGesture2DRef.current = null; draw();
+        let finalState = recalculateGeometry(nextState);
+        if (currentActiveTool === 'midpoint') {
+          const middle = finalState.userPoints[finalState.userPoints.length - 1];
+          finalState = splitSegmentsByPoint(finalState, middle);
+        }
+        stateRef.current = finalState; setState(finalState); pushStateToHistory(finalState); activePoint1Ref.current = null; setActivePoint1(null); segmentDrawGesture2DRef.current = null; draft2DSnapshotRef.current = null; draw();
       }
       return;
     }
