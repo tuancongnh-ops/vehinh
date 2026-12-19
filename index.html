@@ -574,6 +574,43 @@ const distToLine = (p, a, b) => {
   const num = Math.abs((b.y - a.y) * p.x - (b.x - a.x) * p.y + b.x * a.y - b.y * a.x);
   const den = dist(a, b); return den === 0 ? dist(p, a) : num / den;
 };
+// Chỉ giới hạn nét hiển thị của đường vuông góc 2D. Hai điểm dựng và
+// miền đường thẳng vẫn giữ nguyên để tính giao điểm, kéo điểm và xuất dữ liệu.
+const getCompactPerpSpan2D = (line, p1, p2, getPt, scale = 1, linkedPoints = []) => {
+  if (!p1 || !p2 || p2.formulaType !== 'perp_helper' || !Array.isArray(p2.formulaArgs)) return null;
+  if (line.relation !== 'perp' && line.type !== 'line' && line.type !== 'user') return null;
+  const a = getPt(p2.formulaArgs[1]), b = getPt(p2.formulaArgs[2]);
+  const dx = p2.x - p1.x, dy = p2.y - p1.y, len = Math.hypot(dx, dy);
+  if (!a || !b || dist(a, b) < 1e-8 || len < 1e-8 || !Number.isFinite(len)) return null;
+  const ux = dx / len, uy = dy / len;
+  const foot = projectPointOnLine(p1, a, b);
+  const footT = (foot.x - p1.x) * ux + (foot.y - p1.y) * uy;
+  if (!Number.isFinite(footT)) return null;
+  const zoom = Math.max(1e-6, Number(scale) || 1);
+  const margin = 12 / zoom;
+  let lo = Math.min(0, footT), hi = Math.max(0, footT);
+  // Giữ các giao điểm/điểm phụ thuộc thực sự của đường này ở trong nét vẽ,
+  // kể cả khi trực tâm nằm ở ngoài một tam giác tù.
+  const isPair = (aId, bId) => (aId === line.p1Id && bId === line.p2Id) || (aId === line.p2Id && bId === line.p1Id);
+  for (const point of linkedPoints) {
+    if (!point || point.renderPoint === false || point.id === line.p1Id || point.id === line.p2Id) continue;
+    const args = point.formulaArgs || [];
+    const onThisLine = point.id === line.splitPointId ||
+      (point.formulaType === 'intersection' && (isPair(args[0], args[1]) || isPair(args[2], args[3]))) ||
+      (['point_on_line', 'intersection_line_circle'].includes(point.formulaType) && isPair(args[0], args[1]));
+    if (!onThisLine) continue;
+    const t = (point.x - p1.x) * ux + (point.y - p1.y) * uy;
+    const perpendicularError = Math.abs((point.x - p1.x) * uy - (point.y - p1.y) * ux);
+    if (Number.isFinite(t) && perpendicularError < 1e-4 * Math.max(1, len)) { lo = Math.min(lo, t); hi = Math.max(hi, t); }
+  }
+  // Khi điểm nằm ngay trên đường chuẩn, vẫn có một nét đủ dài hai phía để chọn.
+  if ((hi - lo) * zoom < 28) { const mid = (lo + hi) / 2; lo = mid - 20 / zoom; hi = mid + 20 / zoom; }
+  else {
+    if (lo < -1e-7) lo -= margin;
+    if (hi > 1e-7) hi += margin;
+  }
+  return { a: { x: p1.x + ux * lo, y: p1.y + uy * lo }, b: { x: p1.x + ux * hi, y: p1.y + uy * hi } };
+};
 // Mẫu bút thống nhất cho chuột, cảm ứng và stylus. Các trường pressure/tilt
 // được giữ lại trong dữ liệu để nét có thể tái dựng ổn định khi tải lại.
 const strokeSample = (point, event, previous = null) => {
@@ -7094,13 +7131,22 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
     (state.angles || []).forEach(a => { if (selectedIds.includes(a.id)) { _idsToRender.add(a.vertexId); _idsToRender.add(a.p1Id); _idsToRender.add(a.p2Id); } });
     [...(state.circles||[]), ...(state.userCircles||[])].forEach(c => { if (selectedIds.includes(c.id)) { _idsToRender.add(c.centerId); _idsToRender.add(c.radiusPointId); } });
     (state.userPolygons||[]).forEach(p => { if (selectedIds.includes(p.id)) p.pointIds.forEach(id => _idsToRender.add(id)); });
-    const selectedPts = [..._idsToRender].map(id => getPt(id)).filter(p => p);
+    const selectedPts = [..._idsToRender].map(id => getPt(id)).filter(p => p && p.renderPoint !== false);
     if (selectedPts.length === 0) return;
     
     // Tính bounding box ban đầu từ các điểm được chọn
     let minX = Math.min(...selectedPts.map(p => p.x)); let maxX = Math.max(...selectedPts.map(p => p.x));
     let minY = Math.min(...selectedPts.map(p => p.y)); let maxY = Math.max(...selectedPts.map(p => p.y));
 
+    // Tính theo đúng phần nét vuông góc hữu hạn khi sao chép hình.
+    for (const l of state.userLines || []) {
+      if (!selectedIds.includes(l.id) && !(selectedPointIds.includes(l.p1Id) && selectedPointIds.includes(l.p2Id))) continue;
+      const span = getCompactPerpSpan2D(l, getPt(l.p1Id), getPt(l.p2Id), getPt, 1, allPtsMap.values());
+      if (span) {
+        minX = Math.min(minX, span.a.x, span.b.x); maxX = Math.max(maxX, span.a.x, span.b.x);
+        minY = Math.min(minY, span.a.y, span.b.y); maxY = Math.max(maxY, span.a.y, span.b.y);
+      }
+    }
     // Mở rộng bounding box để chứa toàn bộ đường tròn (center ± radius)
     [...(state.circles||[]), ...(state.userCircles||[])].forEach(c => {
       if (selectedIds.includes(c.id) || (selectedPointIds.includes(c.centerId) && selectedPointIds.includes(c.radiusPointId))) {
@@ -7144,7 +7190,8 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
     state.userLines.forEach(l => {
       const p1 = getPt(l.p1Id); const p2 = getPt(l.p2Id);
       if (p1 && p2 && (selectedIds.includes(l.id) || (selectedPointIds.includes(l.p1Id) && selectedPointIds.includes(l.p2Id)))) {
-        drawSeg(p1, p2, l.color || '#000000', l.width || 2, l.lineStyle);
+        const span = getCompactPerpSpan2D(l, p1, p2, getPt, 1, allPtsMap.values());
+        drawSeg(span?.a || p1, span?.b || p2, l.color || '#000000', l.width || 2, l.lineStyle);
         
         // Chỉ vẽ độ dài nếu l.showValue là true (đã bật hiện số đo cho đoạn thẳng này)
         if (l.showValue && l.type === 'segment') {
@@ -7589,6 +7636,12 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
     const drawInfiniteLine = (p1, p2, color, width, style = 'solid') => { const dx = p2.x - p1.x; const dy = p2.y - p1.y; if (Math.hypot(dx, dy) < 1e-3) return; const d = Math.max(W, H) * 2 / viewScale; ctx.beginPath(); ctx.moveTo(p1.x - dx * d, p1.y - dy * d); ctx.lineTo(p1.x + dx * d, p1.y + dy * d); ctx.strokeStyle = color; const savedAlpha = applyLineStyle(style, width); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = savedAlpha; };
     const drawRay = (p1, p2, color, width, style = 'solid') => { const dx = p2.x - p1.x; const dy = p2.y - p1.y; if (Math.hypot(dx, dy) < 1e-3) return; const d = Math.max(W, H) * 2 / viewScale; ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p1.x + dx * d, p1.y + dy * d); ctx.strokeStyle = color; const savedAlpha = applyLineStyle(style, width); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = savedAlpha; };
     const drawSegment = (p1, p2, color, width, style = 'solid') => { ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.strokeStyle = color; const savedAlpha = applyLineStyle(style, width); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = savedAlpha; };
+    const compactPerpSpan = (line, p1, p2) => getCompactPerpSpan2D(line, p1, p2, getPt, viewScale, allPtsMap.values());
+    const drawLineWithCompactPerp = (line, p1, p2, color, width, style = 'solid') => {
+      const span = compactPerpSpan(line, p1, p2);
+      if (span) drawSegment(span.a, span.b, color, width, style);
+      else drawInfiniteLine(p1, p2, color, width, style);
+    };
     const drawInfiniteGraphLine = (p1, p2, color, width, style = 'solid') => {
       if (!p1 || !p2) return;
       const dx = Number(p2.x) - Number(p1.x);
@@ -7784,7 +7837,7 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
 
     if ((activeTool === 'intersection' || activeTool === 'force_tangent') && activeLine1) {
       ctx.save(); ctx.shadowBlur = 10; ctx.shadowColor = '#22c55e';
-      if (activeLine1.entityType === 'line') { const p1 = getPt(activeLine1.p1Id); const p2 = getPt(activeLine1.p2Id); if (p1 && p2) { if (activeLine1.type === 'segment' || activeLine1.type === 'vector') drawSegment(p1, p2, '#22c55e', 4); else if (activeLine1.type === 'ray') drawRay(p1, p2, '#22c55e', 4); else drawInfiniteLine(p1, p2, '#22c55e', 4); } } 
+      if (activeLine1.entityType === 'line') { const p1 = getPt(activeLine1.p1Id); const p2 = getPt(activeLine1.p2Id); if (p1 && p2) { if (activeLine1.type === 'segment' || activeLine1.type === 'vector') drawSegment(p1, p2, '#22c55e', 4); else if (activeLine1.type === 'ray') drawRay(p1, p2, '#22c55e', 4); else drawLineWithCompactPerp(activeLine1, p1, p2, '#22c55e', 4); } } 
       else if (activeLine1.entityType === 'circle') { const center = getPt(activeLine1.centerId); const radPt = getPt(activeLine1.radiusPointId); if (center && radPt) { ctx.beginPath(); ctx.arc(center.x, center.y, dist(center, radPt), 0, 2 * Math.PI); ctx.strokeStyle = '#22c55e'; ctx.lineWidth = 4 / viewScale; ctx.stroke(); } }
       ctx.restore();
     }
@@ -7901,8 +7954,10 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
                 }
         }
         else if (ul.type === 'line') {
+          const compactSpan = compactPerpSpan(ul, p1, p2);
           const division = ul.splitPointId ? getPt(ul.splitPointId) : null;
-          if (division && dist(p1, p2) > 1e-8) {
+          if (compactSpan) drawSegment(compactSpan.a, compactSpan.b, color, width, ul.lineStyle);
+          else if (division && dist(p1, p2) > 1e-8) {
             // Hai nửa đường thẳng từ C, hướng ngược nhau dù C ở ngoài đoạn AB.
             const dx = p2.x - p1.x, dy = p2.y - p1.y;
             drawRay(division, { x: division.x - dx, y: division.y - dy }, color, width, ul.lineStyle);
@@ -8137,7 +8192,15 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
             }
           } else drawSegment(startPt, mousePos, '#a855f7', 1.5, true);
         }
-        else if (activeTool === 'perp' || activeTool === 'parallel') drawSegment(startPt, mousePos, '#a855f7', 1.5, true);
+        else if (activeTool === 'perp' || activeTool === 'parallel') {
+          const a = hoveredLine && getPt(hoveredLine.p1Id), b = hoveredLine && getPt(hoveredLine.p2Id);
+          if (activeTool === 'perp' && a && b && dist(a, b) > 1e-8) {
+            const helper = { x: startPt.x - (b.y - a.y), y: startPt.y + (b.x - a.x), formulaType: 'perp_helper', formulaArgs: [startPt.id, a.id, b.id] };
+            const span = getCompactPerpSpan2D({ type: 'line', relation: 'perp' }, startPt, helper, getPt, viewScale);
+            if (span) drawSegment(span.a, span.b, '#a855f7', 1.5, true);
+            else drawSegment(startPt, mousePos, '#a855f7', 1.5, true);
+          } else drawSegment(startPt, mousePos, '#a855f7', 1.5, true);
+        }
         else if (activeTool === 'tangent') { 
           if (hoveredCircle) { 
             const C = getPt(hoveredCircle.centerId); const RadPt = getPt(hoveredCircle.radiusPointId); 
@@ -8161,7 +8224,7 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
       }
     }
 
-    if (hoveredLine && activeTool !== 'eraser' && activeTool !== 'point_on_line') { const p1 = getPt(hoveredLine.p1Id); const p2 = getPt(hoveredLine.p2Id); if (p1 && p2) { ctx.save(); ctx.shadowBlur = 10; ctx.shadowColor = 'rgba(0,0,0,0.5)'; const glowWidth = hoveredLine.width ? hoveredLine.width + 4 : 5; const color = activeTool === 'toggle_visibility' ? 'rgba(239, 68, 68, 0.4)' : 'rgba(0, 0, 0, 0.2)'; if (hoveredLine.type === 'segment' || hoveredLine.type === 'vector') drawSegment(p1, p2, color, glowWidth); else if (hoveredLine.type === 'ray') drawRay(p1, p2, color, glowWidth); else drawInfiniteLine(p1, p2, color, glowWidth); ctx.restore(); } }
+    if (hoveredLine && activeTool !== 'eraser' && activeTool !== 'point_on_line') { const p1 = getPt(hoveredLine.p1Id); const p2 = getPt(hoveredLine.p2Id); if (p1 && p2) { ctx.save(); ctx.shadowBlur = 10; ctx.shadowColor = 'rgba(0,0,0,0.5)'; const glowWidth = hoveredLine.width ? hoveredLine.width + 4 : 5; const color = activeTool === 'toggle_visibility' ? 'rgba(239, 68, 68, 0.4)' : 'rgba(0, 0, 0, 0.2)'; if (hoveredLine.type === 'segment' || hoveredLine.type === 'vector') drawSegment(p1, p2, color, glowWidth); else if (hoveredLine.type === 'ray') drawRay(p1, p2, color, glowWidth); else drawLineWithCompactPerp(hoveredLine, p1, p2, color, glowWidth); ctx.restore(); } }
     if (hoveredCircle && activeTool !== 'eraser' && activeTool !== 'point_on_line') { const center = getPt(hoveredCircle.centerId); const radPt = getPt(hoveredCircle.radiusPointId); if (center && radPt) { ctx.save(); ctx.shadowBlur = 10; ctx.shadowColor = 'rgba(0,0,0,0.5)'; ctx.beginPath(); ctx.arc(center.x, center.y, dist(center, radPt), 0, 2 * Math.PI); ctx.strokeStyle = activeTool === 'toggle_visibility' ? 'rgba(239, 68, 68, 0.4)' : 'rgba(0,0,0,0.2)'; ctx.lineWidth = (hoveredCircle.width ? hoveredCircle.width + 4 : 5) / viewScale; ctx.stroke(); ctx.restore(); } }
 
     const drawPointAndLabel = (p, isAuto = true) => {
@@ -8752,7 +8815,8 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
       if (!isVisibleLocal(l.id)) continue; 
       const p1 = getPt(l.p1Id); const p2 = getPt(l.p2Id); 
       if (!p1 || !p2) continue; 
-      let d = l.isSegment ? distToSegment(pos, p1, p2) : distToLine(pos, p1, p2); 
+      const span = getCompactPerpSpan2D(l, p1, p2, getPt, currentViewScale, allPtsMap.values());
+      let d = span ? distToSegment(pos, span.a, span.b) : l.isSegment ? distToSegment(pos, p1, p2) : distToLine(pos, p1, p2); 
       if (d < minD) { minD = d; bestLine = l; } 
     } if (bestLine) { setHoveredLine(bestLine); setHoveredFreehand(null); return; } setHoveredLine(null);
 
@@ -9076,7 +9140,8 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
           for (const l of lines) {
             const p1 = getPt(l.p1Id); const p2 = getPt(l.p2Id);
             if (!p1 || !p2) continue;
-            let d = l.isSegment ? distToSegment(currentPos, p1, p2) : distToLine(currentPos, p1, p2);
+            const span = getCompactPerpSpan2D(l, p1, p2, getPt, currentViewScale, allPtsMap.values());
+            let d = span ? distToSegment(currentPos, span.a, span.b) : l.isSegment ? distToSegment(currentPos, p1, p2) : distToLine(currentPos, p1, p2);
             if (d < minD) { minD = d; bestLine = l; }
           }
           if (bestLine) targetId = bestLine.id;
