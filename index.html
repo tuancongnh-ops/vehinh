@@ -587,7 +587,6 @@ const getCompactPerpSpan2D = (line, p1, p2, getPt, scale = 1, linkedPoints = [])
   const footT = (foot.x - p1.x) * ux + (foot.y - p1.y) * uy;
   if (!Number.isFinite(footT)) return null;
   const zoom = Math.max(1e-6, Number(scale) || 1);
-  const margin = 12 / zoom;
   let lo = Math.min(0, footT), hi = Math.max(0, footT);
   // Giữ các giao điểm/điểm phụ thuộc thực sự của đường này ở trong nét vẽ,
   // kể cả khi trực tâm nằm ở ngoài một tam giác tù.
@@ -603,12 +602,10 @@ const getCompactPerpSpan2D = (line, p1, p2, getPt, scale = 1, linkedPoints = [])
     const perpendicularError = Math.abs((point.x - p1.x) * uy - (point.y - p1.y) * ux);
     if (Number.isFinite(t) && perpendicularError < 1e-4 * Math.max(1, len)) { lo = Math.min(lo, t); hi = Math.max(hi, t); }
   }
-  // Khi điểm nằm ngay trên đường chuẩn, vẫn có một nét đủ dài hai phía để chọn.
-  if ((hi - lo) * zoom < 28) { const mid = (lo + hi) / 2; lo = mid - 20 / zoom; hi = mid + 20 / zoom; }
-  else {
-    if (lo < -1e-7) lo -= margin;
-    if (hi > 1e-7) hi += margin;
-  }
+  // Đường cao có độ dài khác 0 phải kết thúc chính xác ở chân đường cao
+  // hoặc điểm giao đã dựng, kể cả khi thu nhỏ hình. Chỉ khi hai đầu trùng nhau
+  // mới hiển thị một nét hai phía để người dùng vẫn chọn được đường vuông góc.
+  if (hi - lo <= 1e-8) { const mid = (lo + hi) / 2; lo = mid - 20 / zoom; hi = mid + 20 / zoom; }
   return { a: { x: p1.x + ux * lo, y: p1.y + uy * lo }, b: { x: p1.x + ux * hi, y: p1.y + uy * hi } };
 };
 // Mẫu bút thống nhất cho chuột, cảm ứng và stylus. Các trường pressure/tilt
@@ -7837,7 +7834,7 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
 
     if ((activeTool === 'intersection' || activeTool === 'force_tangent') && activeLine1) {
       ctx.save(); ctx.shadowBlur = 10; ctx.shadowColor = '#22c55e';
-      if (activeLine1.entityType === 'line') { const p1 = getPt(activeLine1.p1Id); const p2 = getPt(activeLine1.p2Id); if (p1 && p2) { if (activeLine1.type === 'segment' || activeLine1.type === 'vector') drawSegment(p1, p2, '#22c55e', 4); else if (activeLine1.type === 'ray') drawRay(p1, p2, '#22c55e', 4); else drawLineWithCompactPerp(activeLine1, p1, p2, '#22c55e', 4); } } 
+      if (activeLine1.entityType === 'line') { const p1 = getPt(activeLine1.p1Id); const p2 = getPt(activeLine1.p2Id); if (p1 && p2) { if (activeLine1.isSegment || activeLine1.type === 'segment' || activeLine1.type === 'vector') drawSegment(p1, p2, '#22c55e', 4); else if (activeLine1.type === 'ray') drawRay(p1, p2, '#22c55e', 4); else drawLineWithCompactPerp(activeLine1, p1, p2, '#22c55e', 4); } } 
       else if (activeLine1.entityType === 'circle') { const center = getPt(activeLine1.centerId); const radPt = getPt(activeLine1.radiusPointId); if (center && radPt) { ctx.beginPath(); ctx.arc(center.x, center.y, dist(center, radPt), 0, 2 * Math.PI); ctx.strokeStyle = '#22c55e'; ctx.lineWidth = 4 / viewScale; ctx.stroke(); } }
       ctx.restore();
     }
@@ -8224,7 +8221,7 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
       }
     }
 
-    if (hoveredLine && activeTool !== 'eraser' && activeTool !== 'point_on_line') { const p1 = getPt(hoveredLine.p1Id); const p2 = getPt(hoveredLine.p2Id); if (p1 && p2) { ctx.save(); ctx.shadowBlur = 10; ctx.shadowColor = 'rgba(0,0,0,0.5)'; const glowWidth = hoveredLine.width ? hoveredLine.width + 4 : 5; const color = activeTool === 'toggle_visibility' ? 'rgba(239, 68, 68, 0.4)' : 'rgba(0, 0, 0, 0.2)'; if (hoveredLine.type === 'segment' || hoveredLine.type === 'vector') drawSegment(p1, p2, color, glowWidth); else if (hoveredLine.type === 'ray') drawRay(p1, p2, color, glowWidth); else drawLineWithCompactPerp(hoveredLine, p1, p2, color, glowWidth); ctx.restore(); } }
+    if (hoveredLine && activeTool !== 'eraser' && activeTool !== 'point_on_line') { const p1 = getPt(hoveredLine.p1Id); const p2 = getPt(hoveredLine.p2Id); if (p1 && p2) { ctx.save(); ctx.shadowBlur = 10; ctx.shadowColor = 'rgba(0,0,0,0.5)'; const glowWidth = hoveredLine.width ? hoveredLine.width + 4 : 5; const color = activeTool === 'toggle_visibility' ? 'rgba(239, 68, 68, 0.4)' : 'rgba(0, 0, 0, 0.2)'; if (hoveredLine.isSegment || hoveredLine.type === 'segment' || hoveredLine.type === 'vector') drawSegment(p1, p2, color, glowWidth); else if (hoveredLine.type === 'ray') drawRay(p1, p2, color, glowWidth); else drawLineWithCompactPerp(hoveredLine, p1, p2, color, glowWidth); ctx.restore(); } }
     if (hoveredCircle && activeTool !== 'eraser' && activeTool !== 'point_on_line') { const center = getPt(hoveredCircle.centerId); const radPt = getPt(hoveredCircle.radiusPointId); if (center && radPt) { ctx.save(); ctx.shadowBlur = 10; ctx.shadowColor = 'rgba(0,0,0,0.5)'; ctx.beginPath(); ctx.arc(center.x, center.y, dist(center, radPt), 0, 2 * Math.PI); ctx.strokeStyle = activeTool === 'toggle_visibility' ? 'rgba(239, 68, 68, 0.4)' : 'rgba(0,0,0,0.2)'; ctx.lineWidth = (hoveredCircle.width ? hoveredCircle.width + 4 : 5) / viewScale; ctx.stroke(); ctx.restore(); } }
 
     const drawPointAndLabel = (p, isAuto = true) => {
