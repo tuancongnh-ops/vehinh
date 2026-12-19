@@ -1703,6 +1703,29 @@ const MhtmlViewer = ({ htmlContent }) => {
 const DEFAULT_3D_CAMERA = Object.freeze({ yaw: -0.66, pitch: -0.563, zoom: 1, panX: 0, panY: 0 });
 
 // --- TRÌNH XEM HÌNH HỌC 3D TƯƠNG TÁC (KHÔNG PHỤ THUỘC THƯ VIỆN NGOÀI) ---
+// Nút hủy lệnh dựng đang chờ: tách khỏi canvas để click không sinh thêm đối tượng.
+const getDraftCancelPosition = (anchor, bounds) => {
+  const x0 = bounds?.x || 0, y0 = bounds?.y || 0;
+  const width = Math.max(36, bounds?.width || 1), height = Math.max(36, bounds?.height || 1);
+  const minX = x0 + 4, minY = y0 + 4, maxX = x0 + width - 32, maxY = y0 + height - 32;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  if (!anchor || !Number.isFinite(anchor.x) || !Number.isFinite(anchor.y)) return { left: maxX, top: minY };
+  // Ưu tiên trên-phải; đổi phía gần mép để nút không che điểm hoặc bị cắt.
+  const left = anchor.x + 18 <= maxX ? anchor.x + 18 : anchor.x - 46;
+  const top = anchor.y - 39 >= minY ? anchor.y - 39 : anchor.y + 14;
+  return { left: clamp(left, minX, maxX), top: clamp(top, minY, maxY) };
+};
+const DraftCancelButton = ({ anchor, bounds, onCancel }) => {
+  const position = getDraftCancelPosition(anchor, bounds);
+  return <button type="button" data-draft-cancel="true" aria-label="Bỏ chọn và hủy thao tác đang vẽ" title="Bỏ chọn / hủy thao tác (Esc)"
+    className="absolute z-[45] flex items-center justify-center w-7 h-7 rounded-full border border-red-400 bg-white text-red-600 hover:bg-red-600 hover:text-white shadow-md cursor-pointer select-none touch-none focus-visible:ring-2 focus-visible:ring-red-500"
+    style={{ ...position, width: 28, height: 28, pointerEvents: 'auto' }}
+    onPointerDown={e => e.stopPropagation()} onPointerUp={e => e.stopPropagation()}
+    onDoubleClick={e => e.stopPropagation()} onClick={e => { e.stopPropagation(); onCancel(); }}>
+    <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M4 4l8 8m0-8l-8 8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
+  </button>;
+};
+
 const Geometry3DViewer = ({
   state,
   activeTool = 'move',
@@ -1807,6 +1830,7 @@ const Geometry3DViewer = ({
   const [canvasMessage, setCanvasMessage] = useState('');
   const [drawingPlane, setDrawingPlane] = useState('xy');
   const [workStep, setWorkStep] = useState([]);
+  const [draftCancelAnchor3D, setDraftCancelAnchor3D] = useState(null);
   const [draftFreehand, setDraftFreehand] = useState([]);
   const freehand3DFrameRef = useRef(null);
   const freehand3DPointerIdRef = useRef(null);
@@ -3155,6 +3179,22 @@ const Geometry3DViewer = ({
       return v3.add(base, v3.add(v3.mul(basis.u, cu), v3.mul(basis.v, cv)));
     };
     sceneRef.current = { W, H, center: lockedCenter, range: renderRange, gridStep: gridStepForRange(renderRange), transform, unprojectToPlane, pointMap, projectedPoints, lineSegments, circlePaths, anglePaths, measureLabels3D, freehandPaths, imagePaths3D, textItems, faceItems: drawableFaces.map(item => ({ kind: 'face', id: item.face.id, ...item })) };
+    // Dùng phép chiếu vừa render, để nút X đi cùng đối tượng khi pan/zoom/xoay.
+    const lastWork = workStep[workStep.length - 1];
+    let cancelAnchor = null;
+    if (lastWork?.kind === 'point') {
+      const point = pointMap.get(lastWork.id);
+      if (point) cancelAnchor = transform(point);
+    } else if (lastWork?.kind === 'line') {
+      const line = lineSegments.find(item => item.id === lastWork.id);
+      if (line?.pa && line?.pb) cancelAnchor = { x: (line.pa.x + line.pb.x) / 2, y: (line.pa.y + line.pb.y) / 2 };
+    } else if (lastWork?.kind === 'circle') {
+      const circle = circlePaths.find(item => item.id === lastWork.id);
+      if (circle?.center) cancelAnchor = transform(circle.center);
+    }
+    const nextAnchor = cancelAnchor && Number.isFinite(cancelAnchor.x) && Number.isFinite(cancelAnchor.y)
+      ? { x: cancelAnchor.x, y: cancelAnchor.y } : null;
+    setDraftCancelAnchor3D(prev => ((!prev && !nextAnchor) || (prev && nextAnchor && prev.x === nextAnchor.x && prev.y === nextAnchor.y)) ? prev : nextAnchor);
     if (safePoints.length === 0) { ctx.fillStyle = '#64748b'; ctx.font = '600 15px system-ui'; ctx.textAlign = 'center'; ctx.fillText('Chọn công cụ Điểm hoặc AI Vẽ & Giải để bắt đầu dựng hình 3D.', W / 2, H / 2 + 100); }
     if (canvasMessage) setCanvasMessage('');
     } catch (error) {
@@ -3630,7 +3670,7 @@ const Geometry3DViewer = ({
       } catch (error) { console.error('Không thể khôi phục bản vẽ 3D sau khi nhấn ESC:', error); }
     }
     onRequestMove();
-    if (hadDraft) notify('Đã hủy thao tác vẽ 3D bằng ESC.');
+    if (hadDraft) notify('Đã hủy thao tác vẽ 3D.');
   };
   useEffect(() => {
     const handleKeyDown = (e) => {
@@ -4206,6 +4246,7 @@ const Geometry3DViewer = ({
   return (
     <div ref={wrapperRef} className="absolute inset-0 overflow-hidden bg-slate-100 select-none">
       <canvas data-geometry-3d="true" ref={canvasRef} onContextMenu={(e) => { e.preventDefault(); openDistanceEditor3D(eventScreen(e)); }} onDoubleClick={handleDoubleClick} onPointerDown={onPointerDown3D} onPointerMove={onPointerMove3D} onPointerUp={onPointerUp3D} onPointerCancel={onPointerUp3D} onPointerLeave={handlePointerLeave} className={`block w-full h-full touch-none ${activeTool === 'pan' ? 'cursor-grab active:cursor-grabbing' : activeTool === 'move' ? 'cursor-grab active:cursor-grabbing' : 'cursor-crosshair'}`} />
+      {isDrawingTool3D && workStep.length > 0 && <DraftCancelButton anchor={draftCancelAnchor3D} bounds={{ width: viewport.width, height: viewport.height }} onCancel={cancel3DDraft} />}
       {canvasMessage && <div className="absolute inset-0 z-50 flex items-center justify-center bg-slate-100/90 text-slate-700 font-bold text-sm pointer-events-none"><div className="px-5 py-3 rounded-xl bg-white border border-slate-300 shadow-xl">{canvasMessage}</div></div>}
       {!compactUi && panelVisibility.status3D !== false && <div className="absolute top-[118px] left-4 max-w-[min(410px,calc(100%-2rem))] bg-white/95 backdrop-blur rounded-lg border border-slate-300 shadow-lg px-3 py-2 pointer-events-auto">
         <div className="flex items-center gap-2 text-[11px] font-bold text-slate-700"><span className={`inline-block w-2 h-2 rounded-full ${interactionStatus.startsWith('Đang') ? 'bg-amber-500 animate-pulse' : interactionStatus.startsWith('Đã') ? 'bg-emerald-500' : 'bg-sky-500'}`}></span><span>{interactionStatus}</span></div>
@@ -5050,7 +5091,7 @@ function App() {
     setSelectedImageId(null); setIsRotating(false); setEqualitySelection(null); setSelectedIds([]); setSelectedPointIds([]);
     activeToolRef.current = 'move'; setActiveTool('move');
     segmentDrawGesture2DRef.current = null;
-    if (hadDraft) { setToastMessage('Đã hủy thao tác vẽ 2D bằng ESC.'); setTimeout(() => setToastMessage(''), 1800); }
+    if (hadDraft) { setToastMessage('Đã hủy thao tác vẽ 2D.'); setTimeout(() => setToastMessage(''), 1800); }
     draw();
   };
 
@@ -10604,6 +10645,24 @@ Trả về định dạng JSON thuần túy. Với một hình, có thể trả 
               if (annotation) openDistanceEditor2D(annotation.id, e.clientX, e.clientY, pos.x, pos.y);
             }} onDoubleClick={handleCanvasDoubleClick} onPointerDown={onCanvasPointerDown2D} onPointerMove={onCanvasPointerMove2D} onPointerUp={onCanvasPointerUp2D} onPointerCancel={onCanvasPointerUp2D} onPointerLeave={(e) => { if (handDrawMode) handTargetPosRef.current = { ...handTargetPosRef.current, visible: false, pressed: false }; if (!dragSelectRectRef.current && e.buttons === 0) handleCanvasMouseUp(e); }} style={{ touchAction: 'none' }} className={`block ${isPanning || activeTool === 'pan' ? 'cursor-grab active:cursor-grabbing' : 'cursor-crosshair'}` } />
           )}
+          {geometryViewMode === '2d' && activeTool !== 'move' && (activePoint1 || activePoint2 || activeLine1 || activePolygonPoints.length > 0 || activeCurvePoints.length > 0 || equalitySelection) && (() => {
+            const points = [...(state.points || []), ...(state.userPoints || [])];
+            const byId = id => points.find(point => point.id === id);
+            const lastId = activePolygonPoints[activePolygonPoints.length - 1] || activeCurvePoints[activeCurvePoints.length - 1];
+            const pendingPoint = activePoint2 || activePoint1;
+            let anchor = byId(lastId) || (pendingPoint ? byId(pendingPoint.id) || pendingPoint : null);
+            if (!anchor) {
+              let entity = activeLine1;
+              if (!entity && equalitySelection?.type === 'line') entity = getAllLines(state).find(line => line.id === equalitySelection.id);
+              if (!entity && equalitySelection?.type === 'angle') entity = (state.angles || []).find(angle => angle.id === equalitySelection.id);
+              const p1 = byId(entity?.p1Id), p2 = byId(entity?.p2Id);
+              anchor = byId(entity?.centerId || entity?.vertexId) || (p1 && p2 ? { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 } : p1 || p2);
+            }
+            const shell = containerRef.current;
+            const screenAnchor = anchor ? { x: anchor.x * viewScale + viewOffset.x, y: anchor.y * viewScale + viewOffset.y } : null;
+            const bounds = { x: shell?.scrollLeft || 0, y: shell?.scrollTop || 0, width: shell?.clientWidth || 800, height: shell?.clientHeight || 600 };
+            return <DraftCancelButton anchor={screenAnchor} bounds={bounds} onCancel={cancel2DDraft} />;
+          })()}
           {geometryViewMode === '2d' && (() => {
             const projectionPointsOverlay = [...(state.points || []), ...(state.userPoints || [])].filter(point => (point.showProjectionLines || point.projectionLines || point.showDropLines) && !(state.hiddenElements || []).includes(point.id) && Number.isFinite(Number(point.x)) && Number.isFinite(Number(point.y)));
             if (!projectionPointsOverlay.length) return null;
